@@ -1,98 +1,52 @@
-# MacBox GDK
+<div align="center">
 
-Clean-room Xbox Series X|S (GDK) compatibility layer for Apple Silicon Macs and Windows. Combines a PE32+ loader, console runtime libraries (`xgameruntime`, `d3d12_xs`, `dstorage`, `GameInput`, `XMem`, `XAudio2`/`XMA`), an RDNA2-to-DXIL shader recompiler, and a native Apple Metal backend (`MACBOX_GPU=metal`).
+<h1>MacBox GDK</h1>
 
-User-supplied, unencrypted executables only. This repository contains no game files, keys, screenshots, title-specific patches, or DRM bypasses.
+<p><strong>让主机游戏开发者在 Mac 上也能追到每一帧。</strong></p>
 
-## Quick Start (macOS Apple Silicon)
+<p><strong>中文</strong> · <a href="README.en.md">English</a> · <a href="README.ru.md">Русский</a> · <a href="README.fr.md">Français</a> · <a href="README.ja.md">日本語</a> · <a href="README.ko.md">한국어</a></p>
 
-Requires an Apple Silicon Mac on macOS 15+ with Rosetta 2 (`softwareupdate --install-rosetta`), Xcode Command Line Tools, Homebrew, and Apple's [Game Porting Toolkit](https://developer.apple.com/download/all/?q=game%20porting%20toolkit) (provides `D3DMetal.framework` and `libmetalirconverter.dylib`).
+</div>
 
-### 1. Build the runtime and toolchain
+---
 
-```bash
+我们从一个具体的问题出发：当手柄已经连上、画面却停在「按键开始」，开发者能否沿着一次按键，找到它在哪一步丢了？MacBox GDK 是为这种追问而建的开源兼容层。它在 Apple 芯片 Mac 上加载 Xbox Series X|S 的 GDK 程序，把图形工作交给 Metal，也接管输入、声音和存储。项目源自上游 MacBox GDK，并保留 Windows 路径。
+
+```mermaid
+flowchart LR
+    P["GDK 程序"] --> R["加载与运行 · MacBox"]
+    R --> G["图形转换 · Metal"]
+    G --> D["Apple 显卡"]
+```
+
+## 我们要走多远
+
+让同一段程序在不同代的 Mac 上画出一致的像素，让连续穿过多个场景时的内存占用趋于稳定，让每一个已经修过的问题都能用一个小测试重现。我们希望开发者只用自己写的几行输入和一块测试纹理，就能验证下一次改动。
+
+## 已经验证
+
+本地玩家登录后，输入设备查询能返回对应玩家。手柄断开、键盘接替的过程已通过模拟输入验证。
+
+整数纹理清除后的像素值已在 Mac 上读回核对。无需苹果移植工具包的 72 项图形测试已通过。具体游戏的画面、帧率和长时间游玩表现仍需逐项实测。
+
+## 从这里开始
+
+在装有 macOS 15 或更高版本的 Apple 芯片 Mac 上准备好 Rosetta 2、Xcode 命令行工具和 Homebrew。在仓库根目录执行：
+
+```sh
+./setup.sh --without-toolkit
+tools/macos/test-metal.sh --without-toolkit
+```
+
+### 要运行程序
+
+完整运行环境还需要苹果的 Game Porting Toolkit。准备好工具包后执行下列命令，把示例路径换成你有权使用的未加密程序，并将程序、游戏数据、缓存和存档放在仓库外。
+
+```sh
 GPTK_DMG=/path/to/Game_Porting_Toolkit.dmg ./setup.sh
+tools/macos/run.sh run --execute /path/to/title.exe
 ```
 
-Installs Rust (`x86_64-pc-windows-gnullvm`), builds patched x86_64 CrossOver Wine, extracts `D3DMetal.framework` / `libmetalirconverter.dylib` (auto-detected from `~/Downloads` if `GPTK_DMG` is omitted), compiles the native Metal bridge (`target/metal`), and builds `gdk-run.exe`.
+---
 
-### 2. Run a title
-
-Always launch through `tools/macos/run.sh` rather than invoking `gdk-run.exe` directly. `run.sh` sets the full verified Apple Silicon configuration (`MACBOX_GPU=metal`, `WINEMSYNC=1`, Series S profile, MetalFX temporal upscaling, wave64-to-SIMD32 compute compatibility switches, write-watch tracking, and tuned DirectStorage workers) and converts POSIX paths to Wine `Z:\` paths. Running `gdk-run.exe` manually without those switches often causes visual artifacts, missing UI overlays, or poor frame pacing.
-
-```bash
-tools/macos/run.sh run --execute /path/to/your/title/executable.exe
-```
-
-Keep title packages, caches, and save data outside this repository (the runtime rejects paths inside the source tree). The first launch compiles shaders and populates the on-disk DXIL and Metal binary archive caches, so frame times settle once the cache is warm.
-
-Useful overrides (prefix the command above):
-
-```bash
-# Store caches and saves in custom directories
-MACBOX_CACHE_DIR=/path/to/cache \
-MACBOX_DATA_DIR=/path/to/saves \
-MACBOX_METAL_CACHE=/path/to/metal-cache \
-  tools/macos/run.sh run --execute /path/to/your/title/executable.exe
-
-# Common tuning / debug switches
-MACBOX_METAL_FPS_OVERLAY=0               # hide the FPS overlay
-MACBOX_WINDOW_MAX=1280x720               # cap window size
-MACBOX_FIDELITYFX_METALFX=spatial        # temporal (default), spatial, or bilinear
-MACBOX_LOG=info MACBOX_METAL_STATS=1     # print per-frame GPU/CPU/memory stats
-```
-
-Add `--console series-x` after the executable path to report Series X instead of the default Series S profile (Series S is recommended for lower memory and GPU load). See [docs/macos.md](docs/macos.md) for the full list of switches and keyboard/controller mappings.
-
-## Testing
-
-```bash
-cargo test --workspace        # host unit tests
-cargo xtask policy            # clean-room asset and compliance checks
-tools/macos/test-metal.sh --without-toolkit  # 72 tests after ./setup.sh --without-toolkit
-tools/macos/test-metal.sh     # 92 synthetic Metal GPU tests under Wine
-```
-
-## Changelog
-
-### 2026-12-02
-- `67beea2` — Isolated MetalFX temporal/spatial encoding in dedicated retained command buffers with synchronous initialization, input usage checks, and transient `MTLCompilerService` XPC retries (`66/66` Metal tests).
-- `f816a81` — Defaulted `MACBOX_FAULT_TRACKING` off below macOS 27 in `tools/macos/run.sh` and fixed `docs/macos.md` env documentation.
-- `6ec2754` — Refreshed `tools/macos/patches/wineserver-view-tree.patch` against CrossOver 26.3.0 so `./setup.sh` applies cleanly.
-- `9aae538` — Aligned `tools/macos/run.sh` defaults (`WINEMSYNC=1`, `MACBOX_DSTORAGE_WORKERS=6`, `MACBOX_SCREEN_PASS_WAIT=15`, `MACBOX_PRESENT_COMPOSITE=1`).
-- `60c3ac4` — Cut streaming write-watch, texture upload, descriptor-heap sync, and segment-resolution CPU overhead (`MACBOX_HOT_OPEN=4` Metal default, frame-windowed `take_many` streaks, `PAGE_SCRATCH` direct-reservation hashing, `WRAPS`-backed descriptor sync, `REMOVED_RING`/`GROW_RING` validation, `MACBOX_METAL_STATS=1` CPU breakdown; `65/65` Metal tests).
-- `6a23247` — Defaulted `MACBOX_UAV_SIZE_LEVEL0` and `MACBOX_CODE_TABLE_LOADS` on native Metal.
-
-### 2026-12-01
-- `7a267fd` — Cut moving memory footprint, lock contention, and compile stalls (console-RAM-bounded texture eviction, lock-light wrapping, coalesced physical spans, `WrapCacheGuard`, live compute/graphics pipeline wait budgets; `64/64` Metal tests).
-- `f1bae74` — Added native MetalFX temporal upscaling (`MTLFXTemporalScaler`), `RGB9E5` packing, linear aspect-preserving presentation, and exact client-ratio window sizing.
-- `bf16169` — Enabled pipeline-ordered concurrent Metal compute (`MACBOX_METAL_SERIAL_COMPUTE=pipeline`) and `MACBOX_METAL_FAST_IR=1` (`60/60` Metal tests).
-- `25076a8` — Sized Metal texture eviction to host working set and reduced write-watch contention.
-- `42d0a52` — Translated AMD `clzero` clear loops on non-CLZERO / Rosetta hosts.
-- `3dbfac8` — Enabled generic shader clarity and compute defaults in `tools/macos/run.sh`.
-- `4a83a22` / `ca7d552` — Added GitHub Actions CI (`policy`, host tests, Windows non-GPU tests, Clippy correctness).
-- `414e2db` — Bundled BCPack format constant tables by default.
-- `1c39214` — Streamlined the native Metal macOS launcher, setup script, and docs (`59/59` Metal tests).
-- `f59bbea` — Initial clean-room MacBox GDK repository with native Metal backend (`58/58` Metal tests).
-
-## Roadmap
-
-- [ ] Cut remaining CPU time spent scanning and mirroring large shader-visible descriptor heaps during heavy multi-zone streaming.
-- [ ] Cap long-session Metal texture/heap/staging allocations so extended runs stay flat on unified memory.
-- [ ] Expand exact wave64-to-SIMD32 cross-half LDS/UAV ordering (`MACBOX_HALVES_ORDER`, `MACBOX_HALVES_LDS_ORDER`, `MACBOX_HALVES_ACROSS`) with minimal barrier cost.
-- [ ] Reduce per-frame `gpu_ms` through tighter encoder batching, IR lowering cleanup, and redundant barrier elimination.
-- [ ] Grow synthetic test coverage in `tests/fixtures/hle-probe` and `tools/macos/test-metal.sh`.
-
-## Docs & Contributing
-
-- [docs/macos.md](docs/macos.md) — macOS Metal backend, environment switches, and controls
-- [docs/architecture.md](docs/architecture.md) — crate layout and runtime data flow
-- [docs/replay.md](docs/replay.md) — single-frame GPU capture and offline replay
-- [docs/asset-policy.md](docs/asset-policy.md) — clean-room and static policy rules
-- [CONTRIBUTING.md](CONTRIBUTING.md) / [DEVELOPING.md](DEVELOPING.md) — workflow and PR guidelines
-
-Bug reports and PRs are welcome on [GitHub](https://github.com/0xjohnnydev/macbox-gdk/issues). Include your Apple Silicon model, commit hash, exact command, and relevant `MACBOX_LOG=info` / `MACBOX_METAL_STATS=1` output — keep everything clean-room (no proprietary binaries, assets, screenshots, or hashes).
-
-## License
-
-Declared GPL-3.0-or-later; see [LICENSE](LICENSE) and [docs/provenance.md](docs/provenance.md).
+[开发手册 (EN)](docs/runtime-guide.md) · [Mac 设置与手柄 (EN)](docs/macos.md) · [架构 (EN)](docs/architecture.md) · [参与开发 (EN)](CONTRIBUTING.md) · [上游项目](https://github.com/0xjohnnydev/macbox-gdk) · [许可 · GPL-3.0-or-later](LICENSE)
