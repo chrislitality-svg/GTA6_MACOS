@@ -18,7 +18,7 @@ use std::collections::{BTreeMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Mutex, RwLock};
 
-use super::Handle;
+use super::{Handle, span_eviction::select_evictable_spans};
 
 /// One wrapped range.
 #[derive(Debug)]
@@ -556,61 +556,6 @@ fn span_for_root_view(map: &BTreeMap<usize, Wrap>, va: usize, first: usize, run_
     existing
 }
 
-/// Selects spans eligible for background eviction:
-/// 1. Any span strictly contained inside another span in `entries` once unused
-///    for at least 4 frames (owned) or 30 frames (virtual).
-/// 2. Cold owned spans unused for at least `min_age` frames when total
-///    remaining owned spans exceed `owned_bytes_limit` or `owned_count_limit`.
-fn select_evictable_spans(
-    entries: &[(usize, usize, bool, u64)],
-    frame: u64,
-    min_age: u64,
-    owned_bytes_limit: u64,
-    owned_count_limit: usize,
-    max_evict: usize,
-) -> Vec<(usize, usize)> {
-    if entries.is_empty() || max_evict == 0 {
-        return Vec::new();
-    }
-    let mut sorted: Vec<(usize, usize, bool, u64)> = entries.to_vec();
-    sorted.sort_unstable_by(|a, b| a.0.cmp(&b.0).then_with(|| b.1.cmp(&a.1)));
-    let mut out: Vec<(usize, usize)> = Vec::new();
-    let mut live_owned: Vec<(u64, usize, usize)> = Vec::new();
-    let mut owned_bytes = 0u64;
-    let mut max_end = 0usize;
-    for &(s, l, owned, last_used) in &sorted {
-        let end = s.saturating_add(l);
-        let age = frame.saturating_sub(last_used);
-        if end <= max_end && age >= if owned { 4 } else { 30 } {
-            if out.len() < max_evict {
-                out.push((s, l));
-                continue;
-            }
-        } else if end > max_end {
-            max_end = end;
-        }
-        if owned {
-            owned_bytes = owned_bytes.saturating_add(l as u64);
-            live_owned.push((last_used, s, l));
-        }
-    }
-    if out.len() < max_evict && (owned_bytes > owned_bytes_limit || live_owned.len() > owned_count_limit) {
-        live_owned.sort_unstable_by_key(|&(lu, _, _)| lu);
-        let mut rem_count = live_owned.len();
-        for (lu, s, l) in live_owned {
-            if out.len() >= max_evict || (owned_bytes <= owned_bytes_limit && rem_count <= owned_count_limit) {
-                break;
-            }
-            if frame.saturating_sub(lu) >= min_age {
-                out.push((s, l));
-                owned_bytes = owned_bytes.saturating_sub(l as u64);
-                rem_count -= 1;
-            }
-        }
-    }
-    out
-}
-
 /// Evicts subsumed and cold owned spans that have no live descriptor-heap uses,
 /// keeping `MTLResidencySet` bounded during long streaming / driving sessions
 /// without ever invalidating active descriptor slots.
@@ -618,22 +563,6 @@ fn evict_cold_spans(frame: u64) {
     const OWNED_BYTES_LIMIT: u64 = 64 << 20;
     const OWNED_COUNT_LIMIT: usize = 32;
     const MAX_EVICT: usize = 256;
-    let candidates = {
-        let spans = SPANS.read().unwrap_or_else(|e| e.into_inner());
-        if spans.is_empty() {
-            return;
-        }
-        let snap: Vec<(usize, usize, bool, u64)> = spans
-            .iter()
-            .map(|(&(s, l), w)| (s, l, w.owned, w.last_used.load(Ordering::Relaxed)))
-            .collect();
-        let owned_cnt = snap.iter().filter(|x| x.2).count();
-        let min_age = if owned_cnt > 256 { 90 } else { 180 };
-        select_evictable_spans(&snap, frame, min_age, OWNED_BYTES_LIMIT, OWNED_COUNT_LIMIT, MAX_EVICT)
-    };
-    if candidates.is_empty() {
-        return;
-    }
     let mut retired: Vec<Wrap> = Vec::new();
     let mut ids: Vec<u32> = Vec::new();
     let mut views: Vec<Handle> = Vec::new();
@@ -642,15 +571,20 @@ fn evict_cold_spans(frame: u64) {
         // Lock order: `BUILDING.write` -> `SPANS.write` -> `descriptor::metal`.
         let _building = BUILDING.write().unwrap_or_else(|e| e.into_inner());
         let mut spans = SPANS.write().unwrap_or_else(|e| e.into_inner());
+        let snap: Vec<_> = spans
+            .iter()
+            .map(|(&(s, l), w)| (s, l, w.owned, w.last_used.load(Ordering::Relaxed)))
+            .collect();
+        let owned_cnt = snap.iter().filter(|x| x.2).count();
+        let min_age = if owned_cnt > 256 { 90 } else { 180 };
+        // Check live uses before a span counts against the eviction budget.
+        // Hold BUILDING throughout so no descriptor can gain a reference
+        // between this check and removal.
+        let candidates = select_evictable_spans(
+            &snap, frame, min_age, OWNED_BYTES_LIMIT, OWNED_COUNT_LIMIT, MAX_EVICT,
+            |key| !crate::descriptor::metal::has_live_uses(spans[&key].wrap_id),
+        );
         for key in candidates {
-            let Some(w) = spans.get(&key) else { continue };
-            let min_age = if w.owned { 4 } else { 30 };
-            if frame.saturating_sub(w.last_used.load(Ordering::Relaxed)) < min_age {
-                continue;
-            }
-            if crate::descriptor::metal::has_live_uses(w.wrap_id) {
-                continue;
-            }
             if let Some(w) = spans.remove(&key) {
                 views.extend(crate::descriptor::metal::wrap_gone(w.wrap_id));
                 if let Some(id) = w.id {
@@ -662,7 +596,7 @@ fn evict_cold_spans(frame: u64) {
                 }
             }
         }
-        if !retired.is_empty() || !ids.is_empty() {
+        if !removed_wrap_ids.is_empty() {
             let new_max = spans.keys().map(|&(_, l)| l as u64).max().unwrap_or(0);
             SPAN_MAX.store(new_max, Ordering::Relaxed);
         }
@@ -2293,25 +2227,6 @@ mod tests {
             (0x9_0000, 0x2_0000),
         ]);
         assert_eq!(out, vec![(0x1_0000, 0x4_0000), (0x8_0000, 0xb_0000)]);
-    }
-
-    #[test]
-    fn select_evictable_spans_picks_subsumed_and_oldest_cold_owned_spans() {
-        let entries = [
-            // Subsumed owned span (covered by 0x1000..+0x4000), age 10 >= 4 -> evict.
-            (0x1000, 0x2000, true, 190),
-            // Enclosing owned span (fresh), age 1 -> keep.
-            (0x1000, 0x4000, true, 199),
-            // Subsumed virtual span, age 10 < 30 -> keep; age 40 >= 30 -> evict.
-            (0x2000, 0x1000, false, 190),
-            (0x3000, 0x1000, false, 160),
-            // Cold standalone owned spans exceeding byte limit (0x1000 each, limit 0x5000).
-            (0x10_0000, 0x2000, true, 10),
-            (0x20_0000, 0x2000, true, 15),
-            (0x30_0000, 0x2000, true, 195), // fresh (< min_age 180) -> keep
-        ];
-        let picked = select_evictable_spans(&entries, 200, 180, 0x5000, 10, 64);
-        assert_eq!(picked, vec![(0x1000, 0x2000), (0x3000, 0x1000), (0x10_0000, 0x2000), (0x20_0000, 0x2000)]);
     }
 
     #[test]

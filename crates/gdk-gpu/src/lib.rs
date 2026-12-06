@@ -93,6 +93,9 @@ mod list_bench;
 mod memory;
 #[cfg(windows)]
 pub(crate) mod metal;
+#[cfg(all(not(windows), test))]
+#[path = "metal/span_eviction.rs"]
+mod span_eviction;
 pub mod object;
 pub mod pipeline;
 #[cfg(windows)]
