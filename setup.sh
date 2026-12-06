@@ -13,6 +13,12 @@ cd "$ROOT"
 say() { print -P "%F{cyan}==>%f $*"; }
 die() { print -P "%F{red}error:%f $*" >&2; exit 1; }
 
+case "$#:${1:-}" in
+  0:) without_toolkit=0 ;;
+  1:--without-toolkit) without_toolkit=1 ;;
+  *) die "Usage: ./setup.sh [--without-toolkit]" ;;
+esac
+
 # 1. The Mac itself.
 [[ $(uname -m) == arm64 ]] || die "this needs an Apple Silicon Mac (M1 or newer)"
 (( ${$(sw_vers -productVersion)%%.*} >= 15 )) || die "this needs macOS 15 Sequoia or newer"
@@ -75,7 +81,9 @@ else
 fi
 
 # 6. D3DMetal from Apple's Game Porting Toolkit.
-if [[ -d $WINE_DIR/lib/external/D3DMetal.framework ]]; then
+if (( without_toolkit )); then
+  say "preparing Wine and the native Metal bridge for tests without the toolkit"
+elif [[ -d $WINE_DIR/lib/external/D3DMetal.framework ]]; then
   say "D3DMetal already added"
 else
   # (N) keeps zsh quiet when nothing matches, (om) puts the newest first.
@@ -133,6 +141,10 @@ done
 # 7. Native Metal bridge and MacBox itself.
 say "building the native Metal bridge"
 sh tools/macos/metal-bridge.sh target/metal "${CARGO_TARGET_X86_64_PC_WINDOWS_GNULLVM_LINKER:-$ROOT/tools/macos/gnullvm-cc.sh}"
+if (( without_toolkit )); then
+  print "Test environment ready. Run tools/macos/test-metal.sh --without-toolkit"
+  exit 0
+fi
 say "building MacBox"
 cargo build --quiet --release -p gdk-run --target x86_64-pc-windows-gnullvm
 [[ -f macbox.toml ]] || cp macbox.example.toml macbox.toml

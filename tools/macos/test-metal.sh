@@ -2,6 +2,11 @@
 # Run the complete synthetic Metal suite and require hardware cases to execute.
 set -eu
 cd "$(dirname "$0")/../.."
+case "$#:${1:-}" in
+    0:) expected=92 ;;
+    1:--without-toolkit) expected=72 ;;
+    *) echo "Usage: $0 [--without-toolkit]" >&2; exit 2 ;;
+esac
 root=$PWD
 bridge="$root/target/metal"
 stub="$bridge/x86_64-windows/macbox_metal.dll"
@@ -22,20 +27,25 @@ if [ -f "$loader" ] && ! codesign --verify "$loader" 2> /dev/null; then
     echo "Wine's loader ($loader) has no valid code signature, so MetalFX temporal upscaling cannot run. Run ./setup.sh to sign it." >&2
     exit 1
 fi
-resources="$(dirname "$WINE")/../lib/external/D3DMetal.framework/Versions/A/Resources"
-MACBOX_MSC_LIB=${MACBOX_MSC_LIB:-$resources/libmetalirconverter.dylib}
-[ -f "$MACBOX_MSC_LIB" ] || { echo "Set MACBOX_MSC_LIB to the toolkit converter." >&2; exit 1; }
-if [ -z "${MACBOX_HELPER_DXC:-}" ]; then
-    DXC_LIB=${DXC_LIB:-$resources/libdxcompiler.dylib}
-    [ -f "$DXC_LIB" ] || { echo "Set DXC_LIB to the toolkit shader compiler." >&2; exit 1; }
-    MACBOX_HELPER_DXC="$root/target/dxc-d3dmetal"
-    sh tools/macos/dxc-d3dmetal.sh "$MACBOX_HELPER_DXC"
-    export DXC_LIB
+if [ "$#" -eq 1 ]; then
+    unset MACBOX_HELPER_DXC MACBOX_MSC_LIB DXC_LIB
+else
+    resources="$(dirname "$WINE")/../lib/external/D3DMetal.framework/Versions/A/Resources"
+    MACBOX_MSC_LIB=${MACBOX_MSC_LIB:-$resources/libmetalirconverter.dylib}
+    [ -f "$MACBOX_MSC_LIB" ] || { echo "Set MACBOX_MSC_LIB to the toolkit converter." >&2; exit 1; }
+    if [ -z "${MACBOX_HELPER_DXC:-}" ]; then
+        DXC_LIB=${DXC_LIB:-$resources/libdxcompiler.dylib}
+        [ -f "$DXC_LIB" ] || { echo "Set DXC_LIB to the toolkit shader compiler." >&2; exit 1; }
+        MACBOX_HELPER_DXC="$root/target/dxc-d3dmetal"
+        sh tools/macos/dxc-d3dmetal.sh "$MACBOX_HELPER_DXC"
+        export DXC_LIB
+    fi
+    export MACBOX_MSC_LIB MACBOX_HELPER_DXC
 fi
 MACBOX_GPU=metal
 MACBOX_METAL_DLL="Z:$(printf '%s' "$stub" | tr / '\\\\')"
 WINEDLLPATH="$bridge${WINEDLLPATH:+:$WINEDLLPATH}"
-export WINE MACBOX_GPU MACBOX_MSC_LIB MACBOX_METAL_DLL MACBOX_HELPER_DXC WINEDLLPATH
+export WINE MACBOX_GPU MACBOX_METAL_DLL WINEDLLPATH
 
 log=$(mktemp)
 trap 'rm -f "$log"' EXIT
@@ -44,8 +54,8 @@ if ! tools/macos/test-wine.sh -p gdk-gpu --lib metal:: -- --test-threads=1 --noc
     exit 1
 fi
 cat "$log"
-if grep -q 'SKIPPED' "$log" || ! grep -q '^test result: ok\. 90 passed; 0 failed; 0 ignored;' "$log"; then
-    echo "The complete set of 90 Metal tests must run without skips." >&2
+if grep -q 'SKIPPED' "$log" || ! grep -q "^test result: ok\. $expected passed; 0 failed; 0 ignored;" "$log"; then
+    echo "All $expected selected Metal tests must run without skips." >&2
     exit 1
 fi
 # The temporal tests pass on spatial too, and two frames are too few to reach

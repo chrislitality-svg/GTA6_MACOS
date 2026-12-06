@@ -94,7 +94,9 @@ cargo xtask policy
 tools/macos/test-metal.sh
 ```
 
-The Metal test runner requires the local bridge, Wine, a shader compiler and Apple's Metal Shader Converter. It checks the full test count and reports missing hardware cases as failures. Set `WINE` for a custom Wine build; its `lib/wine/x86_64-unix/wine` loader must have a valid code signature (an ad hoc one, `codesign -f -s -`, is enough), or the runner stops. For a separately installed toolkit, set `DXC_LIB` and `MACBOX_MSC_LIB` to its compiler and converter libraries.
+For development without the Game Porting Toolkit, run `./setup.sh --without-toolkit` followed by `tools/macos/test-metal.sh --without-toolkit`. This prepares Wine and the native bridge for the 72 tests that run without the shader tools. Both modes check for skipped tests and verify that MetalFX temporal upscaling ran. The remaining 20 tests require the shader tools.
+
+The full Metal test runner requires the local bridge, Wine, a shader compiler and Apple's Metal Shader Converter. It checks the full test count and reports missing hardware cases as failures. Set `WINE` for a custom Wine build; its `lib/wine/x86_64-unix/wine` loader must have a valid code signature (an ad hoc one, `codesign -f -s -`, is enough), or the runner stops. For a separately installed toolkit, set `DXC_LIB` and `MACBOX_MSC_LIB` to its compiler and converter libraries.
 
 To check Wine's NT object-directory enumeration under Rosetta, run the synthetic probe:
 

@@ -49,7 +49,8 @@ Add `--console series-x` after the executable path to report Series X instead of
 ```bash
 cargo test --workspace        # host unit tests
 cargo xtask policy            # clean-room asset and compliance checks
-tools/macos/test-metal.sh     # 90 synthetic Metal GPU tests under Wine
+tools/macos/test-metal.sh --without-toolkit  # 72 tests after ./setup.sh --without-toolkit
+tools/macos/test-metal.sh     # 92 synthetic Metal GPU tests under Wine
 ```
 
 ## Changelog
