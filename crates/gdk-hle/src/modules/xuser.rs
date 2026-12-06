@@ -1,10 +1,11 @@
 //! XUser: one offline local user, signed in, never a guest, with every
 //! privilege. Served as the user provider's objects from `QueryApiImpl`;
-//! adding a user completes through `xasync` like any other async call. No
-//! input device is associated with the user (there are none, `gameinput`).
+//! adding a user completes through `xasync` like any other async call.
+//! Connected GameInput devices belong to the local user after sign-in.
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
 use std::ffi::{c_char, c_void};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use super::xasync::{self, AsyncBlock, ProviderData};
 use super::xgameruntime::{
@@ -62,6 +63,7 @@ const GAMERTAG: &str = "Player";
 /// The only user; a handle is its address, duplicating and closing are free.
 pub struct User;
 static USER: User = User;
+static ADDED: AtomicBool = AtomicBool::new(false);
 type Handle = *const User;
 
 fn user() -> Handle {
@@ -106,7 +108,10 @@ extern "system" fn add_provider(op: u32, data: *const ProviderData) -> HRESULT {
     // SAFETY: the async runtime passes valid provider data.
     let data = unsafe { &*data };
     match op {
-        BEGIN => xasync::XAsyncComplete(data.block, S_OK, size_of::<Handle>()),
+        BEGIN => {
+            ADDED.store(true, Ordering::Release);
+            xasync::XAsyncComplete(data.block, S_OK, size_of::<Handle>());
+        }
         GET_RESULT => return put(data.buffer.cast::<Handle>(), user()),
         _ => {}
     }
@@ -248,9 +253,12 @@ extern "system" fn token_result(
     xasync::XAsyncGetResult(block, (&raw const TOKEN).cast(), size, buffer, used)
 }
 
-/// No input device belongs to a user.
-extern "system" fn find_for_device(_: This, _device: *const c_void, _: *mut Handle) -> HRESULT {
-    USER_NOT_FOUND
+extern "system" fn find_for_device(_: This, id: *const [u8; 32], out: *mut Handle) -> HRESULT {
+    if put(out, std::ptr::null()) != S_OK || id.is_null() {
+        return xasync::E_INVALIDARG;
+    }
+    // SAFETY: the caller supplies an APP_LOCAL_DEVICE_ID, checked non-null.
+    found(ADDED.load(Ordering::Acquire) && super::gameinput::is_connected(unsafe { &*id }), out)
 }
 
 // Unset slots (no title seen calls them): maximum users, gamer pictures,
@@ -342,6 +350,11 @@ mod tests {
         type Gamertag =
             extern "system" fn(This, Handle, u32, usize, *mut u8, *mut usize) -> HRESULT;
         let this: This = &OBJECT;
+        type FindDevice = extern "system" fn(This, *const [u8; 32], *mut Handle) -> HRESULT;
+        let find = slot::<FindDevice>(&DEVICE_OBJECT, 0x18);
+        let id = crate::modules::gameinput::keyboard_id();
+        let mut paired = std::ptr::null();
+        assert_eq!(find(&DEVICE_OBJECT, &id, &mut paired), USER_NOT_FOUND);
         let mut block = AsyncBlock {
             queue: std::ptr::null(),
             context: std::ptr::null_mut(),
@@ -356,6 +369,12 @@ mod tests {
             S_OK
         );
         assert!(!handle.is_null());
+        assert_eq!(find(&DEVICE_OBJECT, &id, &mut paired), S_OK);
+        assert_eq!(paired, handle);
+        assert_eq!(find(&DEVICE_OBJECT, &[0; 32], &mut paired), USER_NOT_FOUND);
+        assert!(paired.is_null());
+        assert_eq!(find(&DEVICE_OBJECT, std::ptr::null(), &mut paired), xasync::E_INVALIDARG);
+        assert_eq!(find(&DEVICE_OBJECT, &id, std::ptr::null_mut()), xasync::E_INVALIDARG);
         let mut xuid = 0;
         assert_eq!(slot::<GetId>(&OBJECT, 0x58)(this, handle, &mut xuid), S_OK);
         assert_eq!(xuid, XUID);

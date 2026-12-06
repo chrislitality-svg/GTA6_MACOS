@@ -512,6 +512,14 @@ impl Hub {
         }
     }
 
+    fn device_by_id(&self, id: &[u8; 32]) -> Option<&Device> {
+        self.devices.iter().find(|device| device.info.id == *id)
+    }
+
+    fn has_connected_device(&self, id: &[u8; 32]) -> bool {
+        self.device_by_id(id).is_some_and(|d| self.state().slots[d.index].connected)
+    }
+
     fn index(&self, device: *const Device) -> Option<usize> {
         self.devices.iter().position(|d| std::ptr::eq(d, device))
     }
@@ -673,6 +681,15 @@ fn host() -> Box<dyn Source> {
 }
 
 static HUB: LazyLock<&'static Hub> = LazyLock::new(|| Hub::start(host()));
+
+pub(super) fn is_connected(id: &[u8; 32]) -> bool {
+    HUB.has_connected_device(id)
+}
+
+#[cfg(test)]
+pub(super) fn keyboard_id() -> [u8; 32] {
+    HUB.devices[KEYBOARD].info.id
+}
 
 type This = *const Object;
 type Out = *mut *const c_void;
@@ -1010,7 +1027,7 @@ extern "system" fn find_by_id(this: This, id: *const [u8; 32], out: Out) -> HRES
     }
     // SAFETY: checked non-null; the title passes a device id.
     let id = unsafe { &*id };
-    match hub(this).devices.iter().find(|d| d.info.id == *id) {
+    match hub(this).device_by_id(id) {
         Some(device) => {
             // SAFETY: checked non-null.
             unsafe { out.write((device as *const Device).cast()) };
@@ -1945,6 +1962,23 @@ mod tests {
         assert_eq!(FROM_INSIDE.load(Ordering::SeqCst), 1);
         poller.join().unwrap();
         leave.join().unwrap();
+    }
+
+    #[test]
+    fn only_connected_gamepad_ids_are_eligible_for_pairing() {
+        let (hub, host) = fake();
+        let pad = &hub.devices[2].info.id;
+        let fallback = &hub.devices[FALLBACK].info.id;
+        assert!(hub.has_connected_device(fallback));
+        assert!(!hub.has_connected_device(pad));
+        host.lock().unwrap().pads[2] = Some(PadState { buttons: A, ..Default::default() });
+        hub.poll();
+        assert!(hub.has_connected_device(pad));
+        assert!(!hub.has_connected_device(fallback));
+        host.lock().unwrap().pads[2] = None;
+        hub.poll();
+        assert!(!hub.has_connected_device(pad));
+        assert!(hub.has_connected_device(fallback));
     }
 
     #[test]
