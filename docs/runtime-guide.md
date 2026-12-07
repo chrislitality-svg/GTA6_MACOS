@@ -24,7 +24,46 @@ Always launch through `tools/macos/run.sh` rather than invoking `gdk-run.exe` di
 tools/macos/run.sh run --execute /path/to/your/title/executable.exe
 ```
 
-Keep title packages, caches, and save data outside this repository (the runtime rejects paths inside the source tree). The first launch compiles shaders and populates the on-disk DXIL and Metal binary archive caches, so frame times settle once the cache is warm.
+Keep title packages, caches, and save data outside this repository (the runtime rejects paths inside the source tree) on a **local SSD**. To avoid first-run shader compile stutters, pre-warm pipelines into your local cache beforehand:
+
+```bash
+tools/macos/prewarm.sh /path/to/your/title/executable.exe
+```
+
+### Recommended Apple Silicon Presets
+
+```bash
+# 16 GiB Apple Silicon Mac (lowest RAM footprint; run.sh also auto-applies these on <=16 GiB Macs)
+MACBOX_GPU=metal MACBOX_METAL_RETINA=0 MACBOX_METAL_RT_COMPRESS=1 \
+MACBOX_WINDOW_MAX=1280x720 MACBOX_METAL_MAX_TEX_DIM=128 MACBOX_METALFX_FG=0 \
+  tools/macos/run.sh run --execute --console series-s /path/to/your/title/executable.exe
+
+# 24 GiB Apple Silicon Mac (balanced stability, RAM, and native FPS)
+MACBOX_GPU=metal MACBOX_METAL_RETINA=0 MACBOX_METAL_RT_COMPRESS=1 \
+MACBOX_WINDOW_MAX=1280x720 MACBOX_METAL_MAX_TEX_DIM=256 \
+  tools/macos/run.sh run --execute /path/to/your/title/executable.exe
+
+# 24–32 GiB+ 60 FPS target (pre-warmed cache + Temporal MetalFX + Frame Interpolation + wait spin)
+MACBOX_GPU=metal MACBOX_METAL_RETINA=0 MACBOX_METAL_RT_COMPRESS=1 \
+MACBOX_WINDOW_MAX=1280x720 MACBOX_METAL_MAX_TEX_DIM=256 \
+MACBOX_FIDELITYFX_METALFX=temporal MACBOX_METALFX_FG=1 \
+MACBOX_PAIRED_WAVES=1 MACBOX_METAL_FAST_IR=nan MACBOX_WAIT_SPIN_US=50 \
+  tools/macos/run.sh run --execute /path/to/your/title/executable.exe
+
+# 32 GiB+ Apple Silicon Mac (higher visual fidelity)
+MACBOX_GPU=metal MACBOX_METAL_RT_COMPRESS=1 \
+MACBOX_WINDOW_MAX=1920x1080 MACBOX_METAL_MAX_TEX_DIM=1024 \
+  tools/macos/run.sh run --execute /path/to/your/title/executable.exe
+```
+
+### Quantitative A/B Benchmarking (`tools/frame-report`)
+
+Capture runtime logs with `MACBOX_LOG=info MACBOX_METAL_STATS=2`, then summarize or compare two runs:
+
+```bash
+python3 tools/frame-report/frame_report.py run-baseline.log
+python3 tools/frame-report/frame_report.py --compare run-baseline.log run-candidate.log
+```
 
 Useful overrides (prefix the command above):
 
@@ -39,7 +78,8 @@ MACBOX_METAL_CACHE=/path/to/metal-cache \
 MACBOX_METAL_FPS_OVERLAY=0               # hide the FPS overlay
 MACBOX_WINDOW_MAX=1280x720               # cap window size
 MACBOX_FIDELITYFX_METALFX=spatial        # temporal (default), spatial, or bilinear
-MACBOX_LOG=info MACBOX_METAL_STATS=1     # print per-frame GPU/CPU/memory stats
+MACBOX_WAIT_SPIN_US=50                   # opt-in short wait spin polling (0..200 us)
+MACBOX_LOG=info MACBOX_METAL_STATS=2     # print per-frame GPU pass timings & breakdown
 ```
 
 Add `--console series-x` after the executable path to report Series X instead of the default Series S profile (Series S is recommended for lower memory and GPU load). See [docs/macos.md](macos.md) for the full list of switches and keyboard/controller mappings.
@@ -49,8 +89,9 @@ Add `--console series-x` after the executable path to report Series X instead of
 ```bash
 cargo test --workspace        # host unit tests
 cargo xtask policy            # clean-room asset and compliance checks
-tools/macos/test-metal.sh --without-toolkit  # 72 tests after ./setup.sh --without-toolkit
-tools/macos/test-metal.sh     # 92 synthetic Metal GPU tests under Wine
+python3 -m unittest discover -s tools/frame-report -v
+tools/macos/test-metal.sh --without-toolkit  # 73 tests after ./setup.sh --without-toolkit
+tools/macos/test-metal.sh     # 93 synthetic Metal GPU tests under Wine
 ```
 
 ## Changelog

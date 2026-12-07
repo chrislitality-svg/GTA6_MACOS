@@ -67,7 +67,15 @@ This builds `target/metal/x86_64-unix/macbox_metal.so` and `target/metal/x86_64-
 | `MACBOX_METAL_SERIAL_COMPUTE=pipeline\|1\|0` | Compute encoder sync mode (default `pipeline`: concurrent within same pipeline, barrier on pipeline switch; `1`: strict serial; `0`: concurrent) |
 | `MACBOX_METAL_PER_CB_RESIDENCY=0` | Attach `MTLResidencySet` to `MTLCommandQueue` instead of per command buffer via `useResidencySet:` (default per-CB) |
 | `MACBOX_METAL_RT_COMPRESS=1` | Omit speculative `MTLTextureUsageShaderWrite` on pure render targets so Apple7–9 GPUs retain lossless TBDR render-target compression |
-| `MACBOX_METAL_FAST_IR=0\|1\|2` | Metal Shader Converter instrumentation level (`tools/macos/run.sh` defaults to `1`: drops loop-yield / redundant bounds checks while keeping LOD clamps, position invariance, and coherent views) |
+| `MACBOX_METAL_MAX_TEX_DIM=0\|128\|256\|512\|1024` | Cap maximum dimension of streamed compressed mipmapped textures (`0` = uncapped; `256` on 24 GiB Macs, `128` on 16 GiB Macs) |
+| `MACBOX_PAIRED_WAVES=0\|1` | Exact paired wave64-to-SIMD32 compute lowering (`run.sh` defaults to `1`) |
+| `MACBOX_METAL_FAST_IR=nan\|1\|0` | Metal Shader Converter instrumentation level (`run.sh` defaults to `nan`: NaN-safe sampling while preserving hardware bounds checks) |
+| `MACBOX_METAL_WAVE_PLAN=0\|1` | Per-resource `ComputeWave` compute barrier planner (`run.sh` defaults to `1`) |
+| `MACBOX_METAL_TBDR_PIPELINE=0\|1` | Pipeline TBDR render passes on Apple Silicon (`run.sh` defaults to `1`) |
+| `MACBOX_METAL_MERGE_PASSES=0\|1` | Merge consecutive compatible render passes (`run.sh` defaults to `1`) |
+| `MACBOX_METAL_DIRECT_INDIRECT_COMPUTE=0\|1\|2` | Direct dispatch for uncounted single-record indirect compute (`run.sh` defaults to `1`) |
+| `MACBOX_METALFX_FG=0\|1` | Optional MetalFX frame interpolation (`MTLFXFrameInterpolator`); off by default, can double displayed FPS when GPU headroom permits |
+| `MACBOX_WAIT_SPIN_US=<0..200>` | Opt-in microsecond spin polling before blocking on non-alertable `WaitForSingleObject`/`Ex` waits (`0` = off by default, capped at `200`, e.g. `50`) |
 | `MACBOX_TRANSLATE_CLZERO=0\|1` | Toggle PE load-time translation of AMD `clzero` clear loops on hosts without `CLZERO` (auto-enabled on Rosetta / non-AMD hosts) |
 | `MACBOX_REWRITE_TRAPS=0` | Keep emulating trapped AMD-only instructions instead of rewriting each site at its first trap (`monitorx`, `mwaitx`, `rdpru`, single `clwb`, `insertq`; default on) |
 | `MACBOX_FAST_MATH=0\|1` | Toggle fast-math lowering in `gdk-shader` (`tools/macos/run.sh` defaults to `1`) |
@@ -104,7 +112,7 @@ cargo xtask policy
 tools/macos/test-metal.sh
 ```
 
-For development without the Game Porting Toolkit, run `./setup.sh --without-toolkit` followed by `tools/macos/test-metal.sh --without-toolkit`. This prepares Wine and the native bridge for the 72 tests that run without the shader tools. Both modes check for skipped tests and verify that MetalFX temporal upscaling ran. The remaining 20 tests require the shader tools.
+For development without the Game Porting Toolkit, run `./setup.sh --without-toolkit` followed by `tools/macos/test-metal.sh --without-toolkit`. This prepares Wine and the native bridge for the 73 tests that run without the shader tools. Both modes check for skipped tests and verify that MetalFX temporal upscaling ran. The remaining 20 tests require the shader tools.
 
 The full Metal test runner requires the local bridge, Wine, a shader compiler and Apple's Metal Shader Converter. It checks the full test count and reports missing hardware cases as failures. Set `WINE` for a custom Wine build; its `lib/wine/x86_64-unix/wine` loader must have a valid code signature (an ad hoc one, `codesign -f -s -`, is enough), or the runner stops. For a separately installed toolkit, set `DXC_LIB` and `MACBOX_MSC_LIB` to its compiler and converter libraries.
 

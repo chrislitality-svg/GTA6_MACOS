@@ -75,5 +75,9 @@
 Thumbs.db
 .DS_Store
 
+# Python bytecode
+__pycache__/
+*.pyc
+
 # Private notes, kept out of the repository
 HANDOFF.md
