@@ -26,7 +26,7 @@ trap 'rm -f "$so_tmp" "$dll_tmp"' EXIT
 
 /usr/bin/clang -arch x86_64 -mmacosx-version-min=15.0 -O2 -g -fobjc-arc -fvisibility=hidden \
     -Wall -Wno-unused-function -dynamiclib -install_name @rpath/macbox_metal.so -o "$so_tmp" \
-    -x objective-c - -framework Metal -framework MetalFX -framework QuartzCore -framework Foundation -framework AppKit <<'OBJC'
+    -x objective-c - -framework Metal -framework MetalFX -framework QuartzCore -framework Foundation -framework AppKit -framework GameController <<'OBJC'
 // The unix side of MacBox's Metal backend. Wine calls these entries from
 // gdk-run.exe through ntdll's __wine_unix_call with one argument pointer, on
 // the calling thread's unix stack (1 MiB). Every argument struct holds only
@@ -47,6 +47,7 @@ trap 'rm -f "$so_tmp" "$dll_tmp"' EXIT
 #import <QuartzCore/QuartzCore.h>
 #import <QuartzCore/CAMetalLayer.h>
 #import <AppKit/AppKit.h>
+#import <GameController/GameController.h>
 #include <CommonCrypto/CommonDigest.h>
 #include <dlfcn.h>
 #include <errno.h>
@@ -70,7 +71,7 @@ typedef uint32_t NTSTATUS;
 typedef uint64_t u64;
 
 // Raised whenever an entry, an argument struct or a stream command changes.
-#define ABI 18
+#define ABI 20
 
 static id<MTLDevice> device;
 static id<MTLCommandQueue> queue;
@@ -84,9 +85,15 @@ static id<MTLFence> rfence;
 static int rfence_armed;
 static int render_barrier_pending;
 static id<MTLResidencySet> residency;
+static id<MTLResidencySet> residency_wraps;
+static id<MTLResidencySet> residency_recent;
 static os_unfair_lock residency_lock = OS_UNFAIR_LOCK_INIT;
 static int residency_added;
 static u64 residency_removed;
+static int residency_wraps_added;
+static u64 residency_wraps_removed;
+static int residency_recent_added;
+static u64 residency_recent_removed;
 static NSString *const WRAP_LABEL = @"wrap";
 static _Atomic u64 res_wrap_cnt, res_wrap_bytes;
 static _Atomic u64 res_th_cnt, res_th_bytes;
@@ -385,13 +392,15 @@ static u64 now_ns(void)
 static int metal_stats = -1;
 struct stream_stats {
     u64 frames, cbs, words, tlab_bytes;
-    u64 compute_enc, render_enc, blit_enc, render_pipelined;
+    u64 compute_enc, render_enc, blit_enc, render_pipelined, render_merged;
     u64 dispatches, draws, mesh_draws;
     u64 ind_c_batches, ind_c_calls, ind_c_u1, ind_r_batches, ind_r_calls;
-    u64 barriers_c, barriers_c_imp, barriers_r, sync_depth, clear_uav, res_commits;
+    u64 barriers_c, barriers_c_imp, barriers_c_narrow, barriers_c_skip, barriers_r, sync_depth, clear_uav, res_commits;
     u64 res_commit_ns;
     u64 enc_cpu_ns;
     u64 last_report_ns;
+    u64 hud_samples, hud_dips10, hud_dips5;
+    double hud_fps_sum, hud_min_fps;
 };
 static struct stream_stats gstats;
 static _Atomic u64 gstats_gpu_gap_ns;
@@ -554,6 +563,8 @@ static id<MTLCounterSampleBuffer> gprof_acquire_sb(int *out_slot)
     return nil;
 }
 
+static void tex_heap_used_bytes(u64 *th_out, u64 *rh_out);
+
 static void stats_maybe_report_locked(void)
 {
     int st = stats_enabled();
@@ -568,35 +579,45 @@ static void stats_maybe_report_locked(void)
     if (dt_ns < 5000000000ull || !gstats.frames) return;
     double f = (double)gstats.frames;
     os_unfair_lock_lock(&residency_lock);
-    u64 res_allocs = residency ? residency.allocationCount : 0;
-    u64 res_bytes = residency ? residency.allocatedSize : 0;
+    u64 res_allocs = (residency ? residency.allocationCount : 0)
+        + (residency_wraps ? residency_wraps.allocationCount : 0)
+        + (residency_recent ? residency_recent.allocationCount : 0);
+    u64 res_bytes = (residency ? residency.allocatedSize : 0)
+        + (residency_wraps ? residency_wraps.allocatedSize : 0)
+        + (residency_recent ? residency_recent.allocatedSize : 0);
     os_unfair_lock_unlock(&residency_lock);
     u64 gap_ns = atomic_exchange(&gstats_gpu_gap_ns, 0);
     u64 gap_n02 = atomic_exchange(&gstats_gpu_gap_n02, 0);
     u64 gap_n2 = atomic_exchange(&gstats_gpu_gap_n2, 0);
     u64 gap_max = atomic_exchange(&gstats_gpu_gap_max_ns, 0);
+    u64 th_used = 0, rh_used = 0;
+    tex_heap_used_bytes(&th_used, &rh_used);
+    double hud_min = gstats.hud_samples ? gstats.hud_min_fps : -1.0;
+    double hud_avg = gstats.hud_samples ? (gstats.hud_fps_sum / (double)gstats.hud_samples) : -1.0;
     fprintf(stderr,
             "macbox_metal: stats/frame (n=%llu %.1fs): cbs=%.1f enc(c=%.1f r=%.1f b=%.1f) "
             "disp=%.1f draw=%.1f mesh=%.1f ind(c=%.1f/%.1f/u1=%.1f r=%.1f/%.1f) "
-            "bar(c=%.1f+%.1f r=%.1f) sdepth=%.1f clruav=%.1f rpipe=%.1f res_commit=%.2f(%.2fms) "
+            "bar(c=%.1f+%.1f/n=%.1f/s=%.1f r=%.1f) sdepth=%.1f clruav=%.1f rpipe=%.1f rmerge=%.1f res_commit=%.2f(%.2fms) "
             "enc_cpu=%.2fms gpu_gap=%.2fms(>.2:%.1f >2:%.1f max:%.2fms) "
-            "tlab=%.0fKiB res=%llu(%.2fGiB w=%llu/%.2fG th=%llu/%.2fG rh=%llu/%.2fG bh=%llu/%.2fG st=%llu/%.2fG sb=%llu/%.2fG) "
+            "hud(min=%.1f avg=%.1f <10=%llu <5=%llu) "
+            "tlab=%.0fKiB res=%llu(%.2fGiB w=%llu/%.2fG th=%llu/%.2fG(u=%.2fG) rh=%llu/%.2fG(u=%.2fG) bh=%llu/%.2fG st=%llu/%.2fG sb=%llu/%.2fG) "
             "dev=%.2fGiB arch=%llu/%llu shards(l=%llu w=%llu) arch_fail(add=%llu save=%llu mv=%llu)\n",
             gstats.frames, dt_ns * 1e-9,
             gstats.cbs / f, gstats.compute_enc / f, gstats.render_enc / f, gstats.blit_enc / f,
             gstats.dispatches / f, gstats.draws / f, gstats.mesh_draws / f,
             gstats.ind_c_batches / f, gstats.ind_c_calls / f, gstats.ind_c_u1 / f,
             gstats.ind_r_batches / f, gstats.ind_r_calls / f,
-            gstats.barriers_c / f, gstats.barriers_c_imp / f, gstats.barriers_r / f,
-            gstats.sync_depth / f, gstats.clear_uav / f, gstats.render_pipelined / f,
+            gstats.barriers_c / f, gstats.barriers_c_imp / f, gstats.barriers_c_narrow / f, gstats.barriers_c_skip / f, gstats.barriers_r / f,
+            gstats.sync_depth / f, gstats.clear_uav / f, gstats.render_pipelined / f, gstats.render_merged / f,
             gstats.res_commits / f, (gstats.res_commit_ns * 1e-6) / f,
             (gstats.enc_cpu_ns * 1e-6) / f, (gap_ns * 1e-6) / f,
             gap_n02 / f, gap_n2 / f, gap_max * 1e-6,
+            hud_min, hud_avg, gstats.hud_dips10, gstats.hud_dips5,
             (gstats.tlab_bytes / f) / 1024.0,
             res_allocs, res_bytes / 1073741824.0,
             atomic_load(&res_wrap_cnt), atomic_load(&res_wrap_bytes) / 1073741824.0,
-            atomic_load(&res_th_cnt), atomic_load(&res_th_bytes) / 1073741824.0,
-            atomic_load(&res_rh_cnt), atomic_load(&res_rh_bytes) / 1073741824.0,
+            atomic_load(&res_th_cnt), atomic_load(&res_th_bytes) / 1073741824.0, th_used / 1073741824.0,
+            atomic_load(&res_rh_cnt), atomic_load(&res_rh_bytes) / 1073741824.0, rh_used / 1073741824.0,
             atomic_load(&res_bh_cnt), atomic_load(&res_bh_bytes) / 1073741824.0,
             atomic_load(&res_stex_cnt), atomic_load(&res_stex_bytes) / 1073741824.0,
             atomic_load(&res_sbuf_cnt), atomic_load(&res_sbuf_bytes) / 1073741824.0,
@@ -744,7 +765,12 @@ static void os_health_init(void)
 static void say_memory(const char *when)
 {
     os_unfair_lock_lock(&residency_lock);
-    u64 resident = residency.allocatedSize, count = residency.allocationCount;
+    u64 resident = (residency ? residency.allocatedSize : 0)
+        + (residency_wraps ? residency_wraps.allocatedSize : 0)
+        + (residency_recent ? residency_recent.allocatedSize : 0);
+    u64 count = (residency ? residency.allocationCount : 0)
+        + (residency_wraps ? residency_wraps.allocationCount : 0)
+        + (residency_recent ? residency_recent.allocationCount : 0);
     os_unfair_lock_unlock(&residency_lock);
     u64 refused = atomic_load(&wrap_refused_total);
     fprintf(stderr,
@@ -762,13 +788,116 @@ static void make_resident(id<MTLAllocation> allocation)
     os_unfair_lock_unlock(&residency_lock);
 }
 
-// Per-CB useResidencySet: avoids queue-attached kernel re-wiring slow modes
-// (MACBOX_METAL_PER_CB_RESIDENCY=0 restores queue-attached mode).
-static int per_cb_residency = 1;
+static void make_resident_wrap(id<MTLAllocation> allocation)
+{
+    os_unfair_lock_lock(&residency_lock);
+    [residency_recent addAllocation:allocation];
+    residency_recent_added = 1;
+    os_unfair_lock_unlock(&residency_lock);
+}
+
+static void unmake_resident_wrap(id<MTLAllocation> allocation)
+{
+    os_unfair_lock_lock(&residency_lock);
+    if (residency_recent && [residency_recent containsAllocation:allocation]) {
+        [residency_recent removeAllocation:allocation];
+        residency_recent_removed++;
+    } else if (residency_wraps) {
+        [residency_wraps removeAllocation:allocation];
+        residency_wraps_removed++;
+    }
+    os_unfair_lock_unlock(&residency_lock);
+}
+
+static void commit_residency_added(int measure, u64 *cnt_out, u64 *ns_out)
+{
+    os_unfair_lock_lock(&residency_lock);
+    if (residency_added || residency_wraps_added || residency_recent_added) {
+        u64 r0 = measure ? now_ns() : 0;
+        u64 n = 0;
+        if (residency_added) {
+            [residency commit];
+            residency_added = 0;
+            residency_removed = 0;
+            n++;
+        }
+        if (residency_wraps_added) {
+            [residency_wraps commit];
+            residency_wraps_added = 0;
+            residency_wraps_removed = 0;
+            n++;
+        }
+        if (residency_recent_added) {
+            [residency_recent commit];
+            residency_recent_added = 0;
+            residency_recent_removed = 0;
+            n++;
+        }
+        if (measure) {
+            if (ns_out) *ns_out += now_ns() - r0;
+            if (cnt_out) *cnt_out += n;
+        }
+    }
+    os_unfair_lock_unlock(&residency_lock);
+}
+
+static void prune_empty_tex_heaps(void);
+static void maintain_residency_on_present(u64 frame)
+{
+    os_unfair_lock_lock(&residency_lock);
+    u64 r0 = stats_enabled() ? now_ns() : 0;
+    u64 n = 0;
+    if (residency_removed >= 4 || (residency_removed > 0 && (frame & 31) == 0)) {
+        [residency commit];
+        residency_added = 0;
+        residency_removed = 0;
+        n++;
+    }
+    if (residency_recent && residency_recent.allocationCount >= 256 && (frame & 255) == 0) {
+        NSArray<id<MTLAllocation>> *all = residency_recent.allAllocations;
+        if (all.count > 0) {
+            for (id<MTLAllocation> al in all) [residency_wraps addAllocation:al];
+            [residency_wraps commit];
+            residency_wraps_added = 0;
+            residency_wraps_removed = 0;
+            for (id<MTLAllocation> al in all) [residency_recent removeAllocation:al];
+            [residency_recent commit];
+            residency_recent_added = 0;
+            residency_recent_removed = 0;
+            n += 2;
+        }
+    } else if (residency_recent_removed >= 32 || (residency_recent_removed > 0 && (frame & 31) == 0)) {
+        [residency_recent commit];
+        residency_recent_added = 0;
+        residency_recent_removed = 0;
+        n++;
+    }
+    if (residency_wraps_removed >= 64 || (residency_wraps_removed > 0 && (frame & 63) == 0)) {
+        [residency_wraps commit];
+        residency_wraps_added = 0;
+        residency_wraps_removed = 0;
+        n++;
+    }
+    if (n > 0 && stats_enabled()) {
+        gstats.res_commits += n;
+        gstats.res_commit_ns += now_ns() - r0;
+    }
+    os_unfair_lock_unlock(&residency_lock);
+    if ((frame & 63) == 0) {
+        prune_empty_tex_heaps();
+    }
+}
+
+// Queue-attached 3-tier MTLResidencySet default (avoids per-CB attachment
+// overhead now that dynamic wraps commit into the small `residency_recent`
+// tier; set MACBOX_METAL_PER_CB_RESIDENCY=1 to restore per-CB mode).
+static int per_cb_residency = 0;
 static inline void attach_residency(id<MTLCommandBuffer> cb)
 {
-    if (per_cb_residency && residency && cb) {
-        [cb useResidencySet:residency];
+    if (per_cb_residency && cb) {
+        if (residency) [cb useResidencySet:residency];
+        if (residency_wraps) [cb useResidencySet:residency_wraps];
+        if (residency_recent) [cb useResidencySet:residency_recent];
     }
 }
 
@@ -794,22 +923,34 @@ static NTSTATUS init(void *p)
             rfence = [device newFence];
             MTLResidencySetDescriptor *rd = [MTLResidencySetDescriptor new];
             rd.label = @"macbox";
-            rd.initialCapacity = 4096;
+            rd.initialCapacity = 512;
             NSError *e = nil;
             const char *pcbr = getenv("MACBOX_METAL_PER_CB_RESIDENCY");
-            if (pcbr && pcbr[0] == '0' && pcbr[1] == '\0') per_cb_residency = 0;
+            if (pcbr && pcbr[0] == '1' && pcbr[1] == '\0') per_cb_residency = 1;
             residency = [device newResidencySetWithDescriptor:rd error:&e];
-            if (residency) {
+            MTLResidencySetDescriptor *rdw = [MTLResidencySetDescriptor new];
+            rdw.label = @"macbox_wraps";
+            rdw.initialCapacity = 2048;
+            residency_wraps = [device newResidencySetWithDescriptor:rdw error:&e];
+            MTLResidencySetDescriptor *rdr = [MTLResidencySetDescriptor new];
+            rdr.label = @"macbox_recent";
+            rdr.initialCapacity = 256;
+            residency_recent = [device newResidencySetWithDescriptor:rdr error:&e];
+            if (residency && residency_wraps && residency_recent) {
                 [residency requestResidency];
+                [residency_wraps requestResidency];
+                [residency_recent requestResidency];
                 if (!per_cb_residency) {
                     [queue addResidencySet:residency];
+                    [queue addResidencySet:residency_wraps];
+                    [queue addResidencySet:residency_recent];
                 }
             }
             init_cache(a->cache);
             os_health_init();
             mfx_fg_init();
         }
-        if (!device || !queue || !event || !fence || !residency) {
+        if (!device || !queue || !event || !fence || !residency || !residency_wraps || !residency_recent) {
             SAY(a->err, "no Metal device, queue, event or residency set");
             return 0;
         }
@@ -891,6 +1032,172 @@ static CGSize fit_layer(void)
     return size;
 }
 
+// Native AppKit relative mouse-look capture (`MACBOX_MOUSE_PAD`, on unless 0):
+// clicking inside the game window hides the cursor and disassociates cursor
+// position so `event.deltaX/deltaY` deliver true sub-pixel relative motion
+// without screen-edge clamping; Esc, F8, or losing window focus releases it.
+static os_unfair_lock mouse_lock = OS_UNFAIR_LOCK_INIT;
+static double mouse_dx, mouse_dy, mouse_scroll_y;
+static uint32_t mouse_held, mouse_pressed;
+static int mouse_captured, mouse_cursor_hidden, mouse_monitor_installed;
+static __weak NSWindow *mouse_window;
+
+static int mouse_pad_enabled(void)
+{
+    static int on = -1;
+    if (on < 0) {
+        const char *v = getenv("MACBOX_MOUSE_PAD");
+        on = !(v && (!strcmp(v, "0") || !strcmp(v, "off") || !strcmp(v, "false")));
+    }
+    return on;
+}
+
+static void set_mouse_captured_main(int on)
+{
+    if (on && !mouse_captured) {
+        mouse_captured = 1;
+        CGAssociateMouseAndMouseCursorPosition(false);
+        if (!mouse_cursor_hidden) {
+            [NSCursor hide];
+            mouse_cursor_hidden = 1;
+        }
+    } else if (!on && mouse_captured) {
+        mouse_captured = 0;
+        CGAssociateMouseAndMouseCursorPosition(true);
+        if (mouse_cursor_hidden) {
+            [NSCursor unhide];
+            mouse_cursor_hidden = 0;
+        }
+        os_unfair_lock_lock(&mouse_lock);
+        mouse_dx = 0.0;
+        mouse_dy = 0.0;
+        mouse_scroll_y = 0.0;
+        mouse_held = 0;
+        mouse_pressed = 0;
+        os_unfair_lock_unlock(&mouse_lock);
+    }
+}
+
+static void install_mouse_monitor_main(void)
+{
+    if (mouse_monitor_installed) return;
+    mouse_monitor_installed = 1;
+    NSView *view = (__bridge NSView *)metal_view;
+    NSWindow *win = [view isKindOfClass:[NSView class]] ? view.window : nil;
+    mouse_window = win;
+    NSNotificationCenter *nc = [NSNotificationCenter defaultCenter];
+    [nc addObserverForName:NSApplicationDidResignActiveNotification
+                    object:nil
+                     queue:[NSOperationQueue mainQueue]
+                usingBlock:^(__unused NSNotification *note) {
+                    set_mouse_captured_main(0);
+                }];
+    if (win) {
+        [nc addObserverForName:NSWindowDidResignKeyNotification
+                        object:win
+                         queue:[NSOperationQueue mainQueue]
+                    usingBlock:^(__unused NSNotification *note) {
+                        set_mouse_captured_main(0);
+                    }];
+    }
+    NSEventMask mask = NSEventMaskMouseMoved
+        | NSEventMaskLeftMouseDragged
+        | NSEventMaskRightMouseDragged
+        | NSEventMaskOtherMouseDragged
+        | NSEventMaskLeftMouseDown
+        | NSEventMaskLeftMouseUp
+        | NSEventMaskRightMouseDown
+        | NSEventMaskRightMouseUp
+        | NSEventMaskScrollWheel
+        | NSEventMaskKeyDown;
+    [NSEvent addLocalMonitorForEventsMatchingMask:mask handler:^NSEvent *(NSEvent *event) {
+        if (!mouse_pad_enabled()) return event;
+        NSWindow *gw = mouse_window;
+        if (!gw && metal_view) {
+            NSView *v = (__bridge NSView *)metal_view;
+            if ([v isKindOfClass:[NSView class]]) {
+                gw = v.window;
+                mouse_window = gw;
+            }
+        }
+        NSEventType type = event.type;
+        if (type == NSEventTypeKeyDown) {
+            unsigned short kc = event.keyCode;
+            if (kc == 53) { // Escape releases capture
+                if (mouse_captured) set_mouse_captured_main(0);
+            } else if (kc == 100) { // F8 toggles capture
+                if (mouse_captured) {
+                    set_mouse_captured_main(0);
+                } else if (gw && gw.isKeyWindow && NSApp.isActive) {
+                    set_mouse_captured_main(1);
+                }
+            }
+            return event;
+        }
+        if (type == NSEventTypeLeftMouseUp) {
+            os_unfair_lock_lock(&mouse_lock);
+            mouse_held &= ~1u;
+            os_unfair_lock_unlock(&mouse_lock);
+            return event;
+        }
+        if (type == NSEventTypeRightMouseUp) {
+            os_unfair_lock_lock(&mouse_lock);
+            mouse_held &= ~2u;
+            os_unfair_lock_unlock(&mouse_lock);
+            return event;
+        }
+        if (type == NSEventTypeLeftMouseDown) {
+            if (mouse_captured) {
+                os_unfair_lock_lock(&mouse_lock);
+                mouse_held |= 1u;
+                mouse_pressed |= 1u;
+                os_unfair_lock_unlock(&mouse_lock);
+            } else if (gw && event.window == gw && gw.isKeyWindow && NSApp.isActive) {
+                NSView *cv = gw.contentView;
+                NSPoint pt = cv ? [cv convertPoint:event.locationInWindow fromView:nil] : NSZeroPoint;
+                if (cv && NSPointInRect(pt, cv.bounds)) {
+                    set_mouse_captured_main(1);
+                }
+            }
+            return event;
+        }
+        if (type == NSEventTypeRightMouseDown) {
+            if (mouse_captured) {
+                os_unfair_lock_lock(&mouse_lock);
+                mouse_held |= 2u;
+                mouse_pressed |= 2u;
+                os_unfair_lock_unlock(&mouse_lock);
+            }
+            return event;
+        }
+        if (!mouse_captured) return event;
+        if (gw && (!gw.isKeyWindow || !NSApp.isActive)) {
+            set_mouse_captured_main(0);
+            return event;
+        }
+        if (type == NSEventTypeScrollWheel) {
+            if (event.momentumPhase == NSEventPhaseNone) {
+                double sy = event.scrollingDeltaY;
+                if (isfinite(sy) && sy != 0.0) {
+                    os_unfair_lock_lock(&mouse_lock);
+                    mouse_scroll_y += sy;
+                    os_unfair_lock_unlock(&mouse_lock);
+                }
+            }
+            return event;
+        }
+        double dx = event.deltaX;
+        double dy = event.deltaY;
+        if (isfinite(dx) && isfinite(dy) && (dx != 0.0 || dy != 0.0)) {
+            os_unfair_lock_lock(&mouse_lock);
+            mouse_dx += dx;
+            mouse_dy += dy;
+            os_unfair_lock_unlock(&mouse_lock);
+        }
+        return event;
+    }];
+}
+
 // 2: a Metal layer on window `hwnd`'s client area, through winemac.
 struct layer_args { u64 hwnd, ok, width, height; char err[128]; };
 static NTSTATUS make_layer(void *p)
@@ -922,6 +1229,7 @@ static NTSTATUS make_layer(void *p)
             }
             macdrv->on_main_thread(^{
                 layer.pixelFormat = MTLPixelFormatBGRA8Unorm;
+                install_mouse_monitor_main();
             });
             app_nap_suppress(0);
         }
@@ -1131,6 +1439,17 @@ static void fill_fps_hud(struct fps_hud_uniform *hud, float target_w, float targ
                 disp_fps = (double)total_frames / dt;
                 disp_ms = (disp_fps > 0.01) ? (1000.0 / disp_fps) : 999.9;
                 last_update = now;
+                if (stats_enabled()) {
+                    if (gstats.hud_samples == 0 || disp_fps < gstats.hud_min_fps) gstats.hud_min_fps = disp_fps;
+                    gstats.hud_fps_sum += disp_fps;
+                    gstats.hud_samples++;
+                    if (disp_fps < 10.0) {
+                        gstats.hud_dips10++;
+                        if (disp_fps < 5.0) gstats.hud_dips5++;
+                        fprintf(stderr, "macbox_metal: hud_dip fps=%.1f ms=%.1f (dt=%.0fms frames=%llu)\n",
+                                disp_fps, disp_ms, dt * 1e3, total_frames);
+                    }
+                }
             }
         }
     }
@@ -1596,13 +1915,7 @@ static NTSTATUS present(void *p)
                                 &fg_interp_out, &fg_out_w, &fg_out_h, &fg_out_fmt, &fg_out_usage,
                                 out_w, out_h, src.pixelFormat, out_u, fg_retain);
                             if (cur_c && out_c) {
-                                os_unfair_lock_lock(&residency_lock);
-                                if (residency_added) {
-                                    [residency commit];
-                                    residency_added = 0;
-                                    residency_removed = 0;
-                                }
-                                os_unfair_lock_unlock(&residency_lock);
+                                commit_residency_added(0, NULL, NULL);
 
                                 u64 now_fg = now_ns();
                                 double elapsed_s = (fg_prev_time_ns > 0 && now_fg > fg_prev_time_ns)
@@ -1775,13 +2088,7 @@ static NTSTATUS present(void *p)
         }
         id<MTLCommandBuffer> commands = [queue commandBuffer];
         if (__builtin_expect(fg_seeded_this_frame && fg_seed_dst != nil && present_src != nil, 0)) {
-            os_unfair_lock_lock(&residency_lock);
-            if (residency_added) {
-                [residency commit];
-                residency_added = 0;
-                residency_removed = 0;
-            }
-            os_unfair_lock_unlock(&residency_lock);
+            commit_residency_added(0, NULL, NULL);
             id<MTLBlitCommandEncoder> sblit = [commands blitCommandEncoder];
             [sblit waitForFence:fence];
             if (rfence_armed) {
@@ -1849,18 +2156,7 @@ static NTSTATUS present(void *p)
         }
         attach_residency(commands);
         [commands commit];
-        os_unfair_lock_lock(&residency_lock);
-        if (residency_removed >= 64 || (residency_removed > 0 && (a->frame & 31) == 0)) {
-            u64 r0 = stats_enabled() ? now_ns() : 0;
-            [residency commit];
-            residency_added = 0;
-            residency_removed = 0;
-            if (stats_enabled()) {
-                gstats.res_commits++;
-                gstats.res_commit_ns += now_ns() - r0;
-            }
-        }
-        os_unfair_lock_unlock(&residency_lock);
+        maintain_residency_on_present(a->frame);
         stats_maybe_report_locked();
         pthread_mutex_unlock(&submit_lock);
         a->width = target.width;
@@ -1950,7 +2246,7 @@ static NTSTATUS wrap(void *p)
             return 0;
         }
         b.label = WRAP_LABEL;
-        make_resident(b);
+        make_resident_wrap(b);
         atomic_fetch_add(&res_wrap_cnt, 1);
         atomic_fetch_add(&res_wrap_bytes, (u64)b.allocatedSize);
         a->handle = hand_out(b);
@@ -1977,11 +2273,13 @@ static NTSTATUS release_handle(void *p)
             && ([(id<MTLTexture>)object parentTexture] != nil || [(id<MTLTexture>)object buffer] != nil);
         if (!from_heap && !is_view && [object conformsToProtocol:@protocol(MTLAllocation)]) {
             u64 sz = (u64)[(id<MTLAllocation>)object allocatedSize];
+            int is_wrap = 0;
             if ([object conformsToProtocol:@protocol(MTLTexture)]) {
                 atomic_fetch_sub(&res_stex_cnt, 1);
                 atomic_fetch_sub(&res_stex_bytes, sz);
             } else if ([object conformsToProtocol:@protocol(MTLBuffer)]) {
                 if ([(id<MTLBuffer>)object label] == WRAP_LABEL) {
+                    is_wrap = 1;
                     atomic_fetch_sub(&res_wrap_cnt, 1);
                     atomic_fetch_sub(&res_wrap_bytes, sz);
                 } else {
@@ -1989,15 +2287,19 @@ static NTSTATUS release_handle(void *p)
                     atomic_fetch_sub(&res_sbuf_bytes, sz);
                 }
             }
-            os_unfair_lock_lock(&residency_lock);
-            [residency removeAllocation:object];
-            residency_removed++;
-            os_unfair_lock_unlock(&residency_lock);
+            if (is_wrap) {
+                unmake_resident_wrap(object);
+            } else {
+                os_unfair_lock_lock(&residency_lock);
+                [residency removeAllocation:object];
+                residency_removed++;
+                os_unfair_lock_unlock(&residency_lock);
+            }
         }
         object = nil;
         if (from_heap) {
             static _Atomic u64 heap_releases = 0;
-            if ((atomic_fetch_add(&heap_releases, 1) & 63) == 63)
+            if ((atomic_fetch_add(&heap_releases, 1) & 7) == 7)
                 prune_empty_tex_heaps();
         }
     }
@@ -2098,7 +2400,11 @@ static int fast_ir_mode(void)
     static int mode = -1;
     if (mode < 0) {
         const char *v = getenv("MACBOX_METAL_FAST_IR");
-        mode = (v && v[0]) ? atoi(v) : 1;
+        if (v && (!strcmp(v, "nan") || !strcmp(v, "safe"))) {
+            mode = 3;
+        } else {
+            mode = (v && v[0]) ? atoi(v) : 3;
+        }
     }
     return mode;
 }
@@ -2115,8 +2421,15 @@ static uint64_t ir_compat_flags(void)
     uint64_t flags = 1 | 2 | 4 | 16 | 0x80 | 0x600;
     if (family < 1010) flags |= 8 | 32;
     if (family < 1008) flags |= 0x100;
-    if (fast >= 1) flags &= ~(uint64_t)(1 | 32);
-    if (fast >= 2) flags &= ~(uint64_t)(2 | 16 | 0x100);
+    if (fast == 3) {
+        // Safe fast IR (`nan`/`safe`, default): drop loop yield for speed while
+        // keeping hardware bounds checks (bit 1) and sample-NaN-to-zero (bit 32)
+        // so out-of-bounds tile/edge reads never inject garbage/Inf into HDR
+        // bloom or DOF tile classification.
+    } else if (fast >= 1) {
+        flags &= ~(uint64_t)(1 | 32);
+    }
+    if (fast == 2) flags &= ~(uint64_t)(2 | 16 | 0x100);
     return flags;
 }
 
@@ -2132,8 +2445,8 @@ static void configure(IRCompiler *compiler)
     if (ir.CompatibilityFlags) ir.CompatibilityFlags(compiler, flags);
     if (ir.MinimumFamily) ir.MinimumFamily(compiler, family);
     if (ir.Yield) ir.Yield(compiler, yield, yield ? 3 : 0, yield ? 128 : 0, yield ? 2048 : 0);
-    if (ir.GloballyCoherent) ir.GloballyCoherent(compiler, fast >= 2 ? 0 : 1);
-    if (ir.FP64Emulation) ir.FP64Emulation(compiler, fast >= 2 ? 0 : 1);
+    if (ir.GloballyCoherent) ir.GloballyCoherent(compiler, fast == 2 ? 0 : 1);
+    if (ir.FP64Emulation) ir.FP64Emulation(compiler, fast == 2 ? 0 : 1);
     if (ir.FloatToUnorm) ir.FloatToUnorm(compiler, 1);
     if (ir.PayloadReadWA) ir.PayloadReadWA(compiler, 1);
     if (ir.ShaderDetection) ir.ShaderDetection(compiler, family >= 1008);
@@ -2453,7 +2766,10 @@ static dispatch_semaphore_t compiler_xpc_sem(void)
     static dispatch_once_t once;
     dispatch_once(&once, ^{
         const char *v = getenv("MACBOX_METAL_COMPILER_JOBS");
-        long n = (v && v[0]) ? strtol(v, NULL, 10) : 4;
+        long ncpu = sysconf(_SC_NPROCESSORS_ONLN);
+        long def_jobs = (ncpu > 4) ? (ncpu - 2) : 4;
+        if (def_jobs > 12) def_jobs = 12;
+        long n = (v && v[0]) ? strtol(v, NULL, 10) : def_jobs;
         if (n < 1) n = 1;
         if (n > 16) n = 16;
         sem = dispatch_semaphore_create(n);
@@ -2855,6 +3171,14 @@ enum {
 // indirect argument buffers, so clamp look-ahead may batch across it while
 // the barrier itself still executes at its exact stream position.
 static const u64 K_BARRIER_NO_IND = 1ull << 32;
+static const u64 K_BARRIER_SCOPE_TEX_ONLY = 1ull << 33;
+static const u64 K_BARRIER_SCOPE_BUF_ONLY = 1ull << 34;
+static const u64 K_BARRIER_NO_COMPUTE = 1ull << 35;
+static const u64 K_BARRIER_NO_RENDER = 1ull << 36;
+static const u64 K_DISPATCH_NO_IMP_BARRIER = 1ull << 32;
+static const u64 K_DISPATCH_WRITE_BUF = 1ull << 33;
+static const u64 K_DISPATCH_WRITE_TEX = 1ull << 34;
+static const u64 K_DISPATCH_HAS_WRITE_MASK = 1ull << 35;
 
 // Indirect records are clamped on the GPU before they run, as the D3D12
 // path clamps them (src/indirect-clamp.hlsl, the same rules): vertex and
@@ -3004,6 +3328,12 @@ static const char *CLEAR_UAV_SOURCE =
     "struct ClearUavArgs { uint4 v; uint x0; uint y0; uint w; uint h; uint slices; uint channels; uint z0; uint _pad; };\n"
     "kernel void clear_buf_u32(device uint *dst [[buffer(0)]], constant ClearUavArgs &a [[buffer(1)]], uint id [[thread_position_in_grid]]) {\n"
     "    if (id < a.w) { uint ch = max(a.channels, 1u); dst[id] = a.v[id % ch]; }\n"
+    "}\n"
+    "kernel void inline_copy_u32(const device uint *src [[buffer(0)]], device uint *dst [[buffer(1)]], constant uint &n [[buffer(2)]], uint id [[thread_position_in_grid]]) {\n"
+    "    if (id < n) dst[id] = src[id];\n"
+    "}\n"
+    "kernel void inline_fill_u32(device uint *dst [[buffer(0)]], constant uint2 &a [[buffer(1)]], uint id [[thread_position_in_grid]]) {\n"
+    "    if (id < a.x) dst[id] = a.y;\n"
     "}\n"
     "kernel void clear_tex2d_f(texture2d<float, access::write> d [[texture(0)]], constant ClearUavArgs &a [[buffer(0)]], uint2 p [[thread_position_in_grid]]) {\n"
     "    if (p.x < a.w && p.y < a.h) d.write(as_type<float4>(a.v), uint2(a.x0 + p.x, a.y0 + p.y));\n"
@@ -3239,29 +3569,48 @@ static id<MTLTexture> ensure_mfx_exp(void)
     return mfx_exp;
 }
 
+static id<MTLTexture> mfx_exp_one;
+static id<MTLTexture> ensure_mfx_exp_one(void)
+{
+    if (mfx_exp_one) return mfx_exp_one;
+    MTLTextureDescriptor *d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatR16Float
+                                                                                 width:1 height:1 mipmapped:NO];
+    d.storageMode = MTLStorageModeShared;
+    d.usage = MTLTextureUsageShaderRead;
+    id<MTLTexture> t = [device newTextureWithDescriptor:d];
+    if (t) {
+        uint16_t one = 0x3C00; // 1.0 in IEEE-754 binary16
+        [t replaceRegion:MTLRegionMake2D(0, 0, 1, 1) mipmapLevel:0 withBytes:&one bytesPerRow:2];
+        make_resident(t);
+        mfx_exp_one = t;
+    }
+    return mfx_exp_one;
+}
+
 struct clear_uav_args { uint32_t v[4]; uint32_t x0, y0, w, h, slices, channels, z0, _pad; };
 
 static id<MTLComputePipelineState> clear_uav_pipeline(u64 mode)
 {
-    static id<MTLComputePipelineState> made[11];
+    static id<MTLComputePipelineState> made[13];
     static dispatch_once_t once;
     dispatch_once(&once, ^{
         NSError *e = nil;
         id<MTLLibrary> l = [device newLibraryWithSource:[NSString stringWithUTF8String:CLEAR_UAV_SOURCE] options:nil error:&e];
-        static NSString *names[11] = {
+        static NSString *names[13] = {
             @"clear_buf_u32",
             @"clear_tex2d_f", @"clear_tex2d_u", @"clear_tex2d_i",
             @"clear_tex2da_f", @"clear_tex2da_u", @"clear_tex2da_i",
             @"clear_tex3d_f", @"clear_tex3d_u", @"clear_tex3d_i",
-            @"scale_tex3d_f"
+            @"scale_tex3d_f",
+            @"inline_copy_u32", @"inline_fill_u32"
         };
-        for (int i = 0; i < 11; i++) {
+        for (int i = 0; i < 13; i++) {
             id<MTLFunction> f = [l newFunctionWithName:names[i]];
             made[i] = f ? [device newComputePipelineStateWithFunction:f error:&e] : nil;
             if (!made[i]) fprintf(stderr, "macbox_metal: clear_uav[%d] failed: %s\n", i, e.localizedDescription.UTF8String ?: "?");
         }
     });
-    return mode < 11 ? made[mode] : nil;
+    return mode < 13 ? made[mode] : nil;
 }
 
 // Compute kernels for GPU-side indirect RECTANGLE_LIST vertex expansion (3 corners -> 6 triangle vertices).
@@ -3467,11 +3816,8 @@ static int integer_channels(MTLPixelFormat f, int *is_signed, int bits[4])
 // A float clear value for an integer channel, as the double Metal is given:
 // the closest value in the channel's range, ties to even, NaN as 0 (D3D11.3
 // functional spec 5.2.3.1, 3.2.2 and 5.2.3.3; `int_clear.rs` on the Rust
-// side). Given the raw floats, the conversion seen here (x86_64 under
-// Rosetta) truncates fractions and wraps or saturates out-of-range values by
-// format: -1 cleared a UINT32 target to all ones, +inf a SINT32 target to its
-// minimum. The rounding uses floor, so it doesn't depend on the thread's
-// rounding mode.
+// side). Also saturates +inf / >= 2^32 in double precision so x86_64 Rosetta
+// unchecked float-to-int conversion cannot wrap UINT32/SINT32 sentinels.
 static double integer_clear_value(float v, int is_signed, int bits)
 {
     double hi = is_signed ? ldexp(1.0, bits - 1) - 1.0 : ldexp(1.0, bits) - 1.0;
@@ -3481,6 +3827,19 @@ static double integer_clear_value(float v, int is_signed, int bits)
     double f = floor((double)v), d = (double)v - f; // exact for any float
     double r = d > 0.5 ? f + 1.0 : d < 0.5 ? f : (fmod(f, 2.0) == 0.0 ? f : f + 1.0);
     return r < lo ? lo : r > hi ? hi : r;
+}
+
+static MTLClearColor make_clear_color(MTLPixelFormat fmt, u64 w0, u64 w1)
+{
+    float cc[4] = {as_float(w0), as_float(w0 >> 32), as_float(w1), as_float(w1 >> 32)};
+    int is_signed = 0, bits[4];
+    if (integer_channels(fmt, &is_signed, bits)) {
+        return MTLClearColorMake(integer_clear_value(cc[0], is_signed, bits[0]),
+                                 integer_clear_value(cc[1], is_signed, bits[1]),
+                                 integer_clear_value(cc[2], is_signed, bits[2]),
+                                 integer_clear_value(cc[3], is_signed, bits[3]));
+    }
+    return MTLClearColorMake(cc[0], cc[1], cc[2], cc[3]);
 }
 
 // The stages a fence or barrier waits for or covers in a render pass.
@@ -3513,7 +3872,9 @@ static NTSTATUS submit(void *p)
         const u64 *w = (const u64 *)(uintptr_t)a->stream;
         // Encoded and committed under the submit lock, in one piece: fence
         // waits are ordered as encoded (see `present`).
+        u64 sub_enter_ns = stats_enabled() ? now_ns() : 0;
         pthread_mutex_lock(&submit_lock);
+        u64 sub_locked_ns = sub_enter_ns ? now_ns() : 0;
         id<MTLCommandBuffer> commands = [queue commandBufferWithUnretainedReferences];
         NSMutableArray *cb_retain = nil;
         id<MTLComputeCommandEncoder> compute = nil;
@@ -3541,9 +3902,9 @@ static NTSTATUS submit(void *p)
         static int serial_compute = -1;
         if (serial_compute < 0) {
             const char *v = getenv("MACBOX_METAL_SERIAL_COMPUTE");
-            if (!v || !v[0] || strcmp(v, "pipeline") == 0) serial_compute = 2;
-            else if (strcmp(v, "direct") == 0) serial_compute = 3;
+            if (!v || !v[0] || strcmp(v, "direct") == 0) serial_compute = 3;
             else if (strcmp(v, "0") == 0) serial_compute = 0;
+            else if (strcmp(v, "pipeline") == 0) serial_compute = 2;
             else serial_compute = 1;
         }
         static id<MTLDepthStencilState> default_depth = nil;
@@ -3555,10 +3916,10 @@ static NTSTATUS submit(void *p)
         }
         int st_on = stats_enabled();
         u64 st_enc_t0 = st_on ? now_ns() : 0;
-        u64 st_cenc = 0, st_renc = 0, st_benc = 0, st_rpipe = 0;
+        u64 st_cenc = 0, st_renc = 0, st_benc = 0, st_rpipe = 0, st_rmerge = 0;
         u64 st_disp = 0, st_draw = 0, st_mesh = 0;
         u64 st_icb = 0, st_icc = 0, st_icu1 = 0, st_irb = 0, st_irc = 0;
-        u64 st_bc = 0, st_bc_imp = 0, st_br = 0, st_sdepth = 0, st_cuav = 0, st_rcom = 0, st_rcom_ns = 0, st_extra_cbs = 0;
+        u64 st_bc = 0, st_bc_imp = 0, st_bc_narrow = 0, st_bc_skip = 0, st_br = 0, st_sdepth = 0, st_cuav = 0, st_rcom = 0, st_rcom_ns = 0, st_extra_cbs = 0;
         u64 pass_w = 0, pass_h = 0;
         int depth_scratch_dirty = 0, cb_encoded = 0, sub_cb_committed = 0;
         static int tbdr_pipeline = -1;
@@ -3566,6 +3927,13 @@ static NTSTATUS submit(void *p)
             const char *v = getenv("MACBOX_METAL_TBDR_PIPELINE");
             tbdr_pipeline = (!v || strcmp(v, "0") != 0);
         }
+        static int merge_passes = -1;
+        if (merge_passes < 0) {
+            const char *v = getenv("MACBOX_METAL_MERGE_PASSES");
+            merge_passes = (!v || strcmp(v, "0") != 0);
+        }
+        u64 cur_pass_o[52];
+        int has_cur_pass = 0, skip_next_pass = 0;
         // Direct dispatch for uncounted single-record indirect compute (`o[5] == 0 && records == 1`):
         // avoids GPU clamp_batch + MTLFence compute encoder splits (`=1` default, `=2` fence split on dirty, `=0` off).
         static int direct_ind_c = -1;
@@ -3599,7 +3967,7 @@ static NTSTATUS submit(void *p)
 #define RESET_RENDER_CACHE() do { cur_rpipe = 0; cur_rdstate = ~0ull; memset(cur_rh, 0, sizeof(cur_rh)); memset(cur_rtlab, 0, sizeof(cur_rtlab)); cur_has_raster = 0; cur_has_blend = 0; cur_has_sref = 0; cur_vp_n = 0; cur_sc_n = 0; memset(cur_vb_set, 0, sizeof(cur_vb_set)); } while (0)
 #define END_COMPUTE if (compute) { [compute updateFence:fence]; [compute endEncoding]; compute = nil; compute_dirty = 0; compute_wrote_since_enc = 0; ind_c_saw_barrier = 0; rfence_armed = 0; render_barrier_pending = 0; gprof_cur = -1; RESET_COMPUTE_CACHE(); }
 #define END_BLIT if (blit) { [blit updateFence:fence]; [blit endEncoding]; blit = nil; depth_scratch_dirty = 0; rfence_armed = 0; render_barrier_pending = 0; gprof_cur = -1; }
-#define END_RENDER if (render) { [render updateFence:rfence afterStages:ALL_RENDER]; [render endEncoding]; render = nil; render_dirty = 0; rect_expanded_next = 0; pass_w = 0; pass_h = 0; rfence_armed = 1; gprof_cur = -1; RESET_RENDER_CACHE(); }
+#define END_RENDER if (render) { [render updateFence:rfence afterStages:ALL_RENDER]; [render endEncoding]; render = nil; render_dirty = 0; rect_expanded_next = 0; pass_w = 0; pass_h = 0; has_cur_pass = 0; skip_next_pass = 0; rfence_armed = 1; gprof_cur = -1; RESET_RENDER_CACHE(); }
 #define COMPUTE if (!compute) { END_BLIT END_RENDER \
             if (gprof_sb && gprof_nsamp + 2 <= GPROF_MAX_SAMPLES && gprof_rc < GPROF_MAX_RECS) { \
                 MTLComputePassDescriptor *cpd = [MTLComputePassDescriptor computePassDescriptor]; \
@@ -3631,18 +3999,7 @@ static NTSTATUS submit(void *p)
                 gprof_cur = -1; \
             } \
             [blit waitForFence:fence]; if (rfence_armed) [blit waitForFence:rfence]; st_benc++; cb_encoded = 1; }
-#define FLUSH_RESIDENCY() do { \
-            os_unfair_lock_lock(&residency_lock); \
-            if (residency_added) { \
-                u64 _r0 = st_on ? now_ns() : 0; \
-                [residency commit]; \
-                if (st_on) st_rcom_ns += now_ns() - _r0; \
-                residency_added = 0; \
-                residency_removed = 0; \
-                st_rcom++; \
-            } \
-            os_unfair_lock_unlock(&residency_lock); \
-        } while (0)
+#define FLUSH_RESIDENCY() do { commit_residency_added(st_on, &st_rcom, &st_rcom_ns); } while (0)
 #define FLUSH_PRE_MFX() do { \
             if (render || rfence_armed) { BLIT END_BLIT } \
             else { END_COMPUTE END_BLIT END_RENDER } \
@@ -3836,8 +4193,15 @@ static NTSTATUS submit(void *p)
                         GPROF_TAG(1);
                         GPROF_CPIPE(o[8]);
                         st_icc += 1;
-                        compute_dirty = 1;
-                        compute_wrote_since_enc = 1;
+                        if (header & K_DISPATCH_HAS_WRITE_MASK) {
+                            int wmask = ((header & K_DISPATCH_WRITE_BUF) ? 1 : 0)
+                                      | ((header & K_DISPATCH_WRITE_TEX) ? 2 : 0);
+                            compute_dirty |= wmask;
+                            if (wmask) compute_wrote_since_enc = 1;
+                        } else {
+                            compute_dirty = 3;
+                            compute_wrote_since_enc = 1;
+                        }
                         break;
                     }
                     if (clamped_at && clamped_at[k]) {
@@ -3944,8 +4308,15 @@ static NTSTATUS submit(void *p)
                     GPROF_TAG(1);
                     GPROF_CPIPE(o[8]);
                     st_icc += records;
-                    compute_dirty = 1;
-                    compute_wrote_since_enc = 1;
+                    if (header & K_DISPATCH_HAS_WRITE_MASK) {
+                        int wmask = ((header & K_DISPATCH_WRITE_BUF) ? 1 : 0)
+                                  | ((header & K_DISPATCH_WRITE_TEX) ? 2 : 0);
+                        compute_dirty |= wmask;
+                        if (wmask) compute_wrote_since_enc = 1;
+                    } else {
+                        compute_dirty = 3;
+                        compute_wrote_since_enc = 1;
+                    }
                     break;
                 }
                 if (!render) { ok = 0; break; }
@@ -3993,9 +4364,17 @@ static NTSTATUS submit(void *p)
                 if (st_on >= 3 && compute && cur_cpipe && cur_cpipe != o[0]) { END_COMPUTE }
                 COMPUTE
                 if (compute_dirty && (serial_compute == 2 || serial_compute == 3) && cur_cpipe && cur_cpipe != o[0]) {
-                    [compute memoryBarrierWithScope:MTLBarrierScopeBuffers | MTLBarrierScopeTextures];
-                    st_bc_imp++;
-                    compute_dirty = 0;
+                    if (serial_compute == 3 && (header & K_DISPATCH_NO_IMP_BARRIER)) {
+                        st_bc_skip++;
+                    } else {
+                        MTLBarrierScope iscope = 0;
+                        if (compute_dirty & 1) iscope |= MTLBarrierScopeBuffers;
+                        if (compute_dirty & 2) iscope |= MTLBarrierScopeTextures;
+                        if (compute_dirty != 3) st_bc_narrow++;
+                        [compute memoryBarrierWithScope:iscope];
+                        st_bc_imp++;
+                        compute_dirty = 0;
+                    }
                 }
                 if (cur_cpipe != o[0]) { [compute setComputePipelineState:OBJ(o[0])]; cur_cpipe = o[0]; }
                 if (o[1] && cur_ch0 != o[1]) { [compute setBuffer:OBJ(o[1]) offset:0 atIndex:0]; cur_ch0 = o[1]; }
@@ -4015,21 +4394,48 @@ static NTSTATUS submit(void *p)
                 GPROF_TAG(1);
                 GPROF_CPIPE(o[0]);
                 st_disp++;
-                compute_dirty = 1;
-                compute_wrote_since_enc = 1;
+                if (header & K_DISPATCH_HAS_WRITE_MASK) {
+                    int wmask = ((header & K_DISPATCH_WRITE_BUF) ? 1 : 0)
+                              | ((header & K_DISPATCH_WRITE_TEX) ? 2 : 0);
+                    compute_dirty |= wmask;
+                    if (wmask) compute_wrote_since_enc = 1;
+                } else {
+                    compute_dirty = 3;
+                    compute_wrote_since_enc = 1;
+                }
                 break;
             case K_BARRIER:
                 // Inside a compute encoder or a render pass, a memory barrier;
                 // skip redundant barriers with no intervening work (new encoders
-                // already synchronized via `waitForFence:`).
+                // already synchronized via `waitForFence:`), skip non-compute
+                // transitions inside compute encoders, and narrow scope to only
+                // the dirty (Buffers/Textures) subset actually requested.
                 if (compute && compute_dirty) {
-                    [compute memoryBarrierWithScope:MTLBarrierScopeBuffers | MTLBarrierScopeTextures];
-                    st_bc++;
-                    compute_dirty = 0;
+                    if (header & K_BARRIER_NO_COMPUTE) {
+                        st_bc_skip++;
+                    } else {
+                        int wanted = (header & K_BARRIER_SCOPE_TEX_ONLY) ? 2
+                            : ((header & K_BARRIER_SCOPE_BUF_ONLY) ? 1 : 3);
+                        int eff = compute_dirty & wanted;
+                        if (eff == 0) {
+                            st_bc_skip++;
+                        } else {
+                            MTLBarrierScope scope = 0;
+                            if (eff & 1) scope |= MTLBarrierScopeBuffers;
+                            if (eff & 2) scope |= MTLBarrierScopeTextures;
+                            if (eff != 3) st_bc_narrow++;
+                            [compute memoryBarrierWithScope:scope];
+                            st_bc++;
+                            compute_dirty &= ~eff;
+                        }
+                    }
                 }
                 if (compute && (header & K_BARRIER_NO_IND) == 0) ind_c_saw_barrier = 1;
-                if (render && render_dirty) {
-                    [render memoryBarrierWithScope:MTLBarrierScopeBuffers | MTLBarrierScopeTextures
+                if (render && render_dirty && (header & K_BARRIER_NO_RENDER) == 0) {
+                    MTLBarrierScope rscope = MTLBarrierScopeBuffers | MTLBarrierScopeTextures;
+                    if (header & K_BARRIER_SCOPE_TEX_ONLY) rscope = MTLBarrierScopeTextures;
+                    else if (header & K_BARRIER_SCOPE_BUF_ONLY) rscope = MTLBarrierScopeBuffers;
+                    [render memoryBarrierWithScope:rscope
                                        afterStages:ALL_RENDER
                                       beforeStages:ALL_RENDER];
                     st_br++;
@@ -4040,18 +4446,69 @@ static NTSTATUS submit(void *p)
                 break;
             case K_COPY:
                 if (len != 6) { ok = 0; break; }
+                // Keep small/medium 4-byte-aligned non-overlapping buffer copies inside an
+                // active compute encoder to avoid COMPUTE -> BLIT -> COMPUTE fence drains.
+                if (compute && o[4] > 0 && o[4] <= 262144 && ((o[1] | o[3] | o[4]) & 3) == 0
+                    && (o[0] != o[2] || o[1] + o[4] <= o[3] || o[3] + o[4] <= o[1])) {
+                    id<MTLComputePipelineState> cp = clear_uav_pipeline(11);
+                    if (cp) {
+                        if (compute_dirty & 1) {
+                            [compute memoryBarrierWithScope:MTLBarrierScopeBuffers];
+                            compute_dirty &= ~1;
+                        }
+                        uint32_t nw = (uint32_t)(o[4] >> 2);
+                        [compute setComputePipelineState:cp];
+                        [compute setBuffer:OBJ(o[0]) offset:o[1] atIndex:0];
+                        [compute setBuffer:OBJ(o[2]) offset:o[3] atIndex:1];
+                        [compute setBytes:&nw length:sizeof(nw) atIndex:2];
+                        [compute dispatchThreadgroups:MTLSizeMake((nw + 255) / 256, 1, 1)
+                                threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                        [compute memoryBarrierWithScope:MTLBarrierScopeBuffers];
+                        RESET_COMPUTE_CACHE();
+                        compute_dirty &= ~1;
+                        compute_wrote_since_enc = 1;
+                        break;
+                    }
+                }
                 BLIT
                 GPROF_TAG(2);
                 [blit copyFromBuffer:OBJ(o[0]) sourceOffset:o[1] toBuffer:OBJ(o[2]) destinationOffset:o[3] size:o[4]];
                 break;
             case K_FILL:
                 if (len != 5) { ok = 0; break; }
+                // Keep small/medium 4-byte-aligned buffer fills inside an active compute encoder.
+                if (compute && o[2] > 0 && o[2] <= 262144 && ((o[1] | o[2]) & 3) == 0) {
+                    id<MTLComputePipelineState> fp = clear_uav_pipeline(12);
+                    if (fp) {
+                        if (compute_dirty & 1) {
+                            [compute memoryBarrierWithScope:MTLBarrierScopeBuffers];
+                            compute_dirty &= ~1;
+                        }
+                        uint32_t b = (uint32_t)(o[3] & 0xffu);
+                        uint32_t args[2] = { (uint32_t)(o[2] >> 2), b | (b << 8) | (b << 16) | (b << 24) };
+                        [compute setComputePipelineState:fp];
+                        [compute setBuffer:OBJ(o[0]) offset:o[1] atIndex:0];
+                        [compute setBytes:args length:sizeof(args) atIndex:1];
+                        [compute dispatchThreadgroups:MTLSizeMake((args[0] + 255) / 256, 1, 1)
+                                threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                        [compute memoryBarrierWithScope:MTLBarrierScopeBuffers];
+                        RESET_COMPUTE_CACHE();
+                        compute_dirty &= ~1;
+                        compute_wrote_since_enc = 1;
+                        break;
+                    }
+                }
                 BLIT
                 GPROF_TAG(2);
                 [blit fillBuffer:OBJ(o[0]) range:NSMakeRange(o[1], o[2]) value:(uint8_t)o[3]];
                 break;
             case K_PASS: {
                 if (len != 53) { ok = 0; break; }
+                if (skip_next_pass && render) {
+                    skip_next_pass = 0;
+                    st_rmerge++;
+                    break;
+                }
                 END_BLIT
                 END_RENDER
                 // Hoist indirect-draw clamping across all consecutive barrier-free render
@@ -4237,16 +4694,7 @@ static NTSTATUS submit(void *p)
                     else d.slice = c[1] >> 16 & 0xffff;
                     d.loadAction = loads[(c[2] & 0xff) % 3];
                     d.storeAction = stores[(c[2] >> 8 & 0xff) % 2];
-                    float cc[4] = {as_float(c[3]), as_float(c[3] >> 32), as_float(c[4]), as_float(c[4] >> 32)};
-                    int is_signed = 0, bits[4];
-                    if (integer_channels(ct.pixelFormat, &is_signed, bits)) {
-                        d.clearColor = MTLClearColorMake(integer_clear_value(cc[0], is_signed, bits[0]),
-                                                         integer_clear_value(cc[1], is_signed, bits[1]),
-                                                         integer_clear_value(cc[2], is_signed, bits[2]),
-                                                         integer_clear_value(cc[3], is_signed, bits[3]));
-                    } else {
-                        d.clearColor = MTLClearColorMake(cc[0], cc[1], cc[2], cc[3]);
-                    }
+                    d.clearColor = make_clear_color(ct.pixelFormat, c[3], c[4]);
                 }
                 const u64 *dp = o + 40, *st = o + 44;
                 if (dp[0]) {
@@ -4311,9 +4759,69 @@ static NTSTATUS submit(void *p)
                 }
                 pass_w = o[48];
                 pass_h = o[49];
+                memcpy(cur_pass_o, o, sizeof(cur_pass_o));
+                has_cur_pass = 1;
                 break;
             }
             case K_END_PASS:
+                if (merge_passes && render && has_cur_pass && at + len < a->words) {
+                    // Peek past intervening K_BARRIER words (e.g. segment joins or
+                    // non-target transitions) so consecutive same-target render passes
+                    // stay in one Metal tile-memory encoder.
+                    u64 peek = at + len;
+                    while (peek < a->words) {
+                        u64 ph = w[peek], pl = (ph >> 16) & 0xffff, pk = ph & 0xffff;
+                        if (pk == K_BARRIER && pl > 0 && peek + pl <= a->words) {
+                            peek += pl;
+                        } else {
+                            break;
+                        }
+                    }
+                    if (peek < a->words) {
+                    u64 nh = w[peek], nl = (nh >> 16) & 0xffff, nk = nh & 0xffff;
+                    if (nk == K_PASS && nl == 53 && peek + nl <= a->words) {
+                        const u64 *no = w + peek + 1;
+                        int same = (no[48] == cur_pass_o[48] && no[49] == cur_pass_o[49]
+                                    && no[50] == cur_pass_o[50] && no[51] == cur_pass_o[51]);
+                        for (int ci = 0; same && ci < 8; ci++) {
+                            const u64 *nc = no + 5 * ci, *cc = cur_pass_o + 5 * ci;
+                            if (nc[0] != cc[0]) { same = 0; break; }
+                            if (nc[0] && (nc[1] != cc[1]
+                                          || (nc[2] & 0xff) % 3 == 1
+                                          || ((nc[2] >> 8) & 0xff) % 2 != ((cc[2] >> 8) & 0xff) % 2)) {
+                                same = 0; break;
+                            }
+                        }
+                        if (same) {
+                            const u64 *nd = no + 40, *cd = cur_pass_o + 40;
+                            if (nd[0] != cd[0] || (nd[0] && (nd[1] != cd[1]
+                                || (nd[2] & 0xff) % 3 == 1
+                                || ((nd[2] >> 8) & 0xff) % 2 != ((cd[2] >> 8) & 0xff) % 2))) same = 0;
+                        }
+                        if (same) {
+                            const u64 *ns = no + 44, *cs = cur_pass_o + 44;
+                            if (ns[0] != cs[0] || (ns[0] && (ns[1] != cs[1]
+                                || (ns[2] & 0xff) % 3 == 1
+                                || ((ns[2] >> 8) & 0xff) % 2 != ((cs[2] >> 8) & 0xff) % 2))) same = 0;
+                        }
+                        if (same && clamped_at) {
+                            for (u64 i = peek + nl, k = indirect_seen; i < a->words;) {
+                                u64 h = w[i], l = (h >> 16) & 0xffff, sk = h & 0xffff;
+                                if (l == 0 || sk == K_END_PASS || sk == K_PASS) break;
+                                if (sk == K_INDIRECT && l == 17) {
+                                    if (w[i + 1] != 2 && !clamped_at[k] && w[i + 5] && w[i + 2]) { same = 0; break; }
+                                    k++;
+                                }
+                                i += l;
+                            }
+                        }
+                        if (same) {
+                            skip_next_pass = 1;
+                            break;
+                        }
+                    }
+                    }
+                }
                 END_RENDER
                 break;
             case K_RENDER_PIPELINE:
@@ -4760,7 +5268,15 @@ static NTSTATUS submit(void *p)
                 // Prefer MetalFX Temporal when depth & motion vectors are supplied.
                 if (umode == 0 && depth_tex && motion_tex && [MTLFXTemporalScalerDescriptor supportsDevice:device]
                     && mfx_temporal_allowed()) {
-                    int auto_exp = ((uflags & 0x20ull) != 0) || !exp_tex;
+                    // MetalFX temporal auto-exposure blacks out or corrupts frames whenever
+                    // the HDR color buffer contains a +Inf texel; prefer an explicit 1x1
+                    // R16Float exposure texture (title's or constant 1.0) unless opted in.
+                    static int env_auto_exp = -1;
+                    if (env_auto_exp < 0) {
+                        const char *ae = getenv("MACBOX_METALFX_AUTO_EXP");
+                        env_auto_exp = (ae && strcmp(ae, "1") == 0) ? 1 : 0;
+                    }
+                    int auto_exp = env_auto_exp && (((uflags & 0x20ull) != 0) || !exp_tex);
                     int disp_mv = (uflags & 0x2ull) != 0;
                     int jit_mv = (uflags & 0x4ull) != 0;
                     int dyn_res = ((uflags & 0x40ull) != 0) || in_w != color_view.width || in_h != color_view.height;
@@ -4842,22 +5358,26 @@ static NTSTATUS submit(void *p)
                         id<MTLTexture> out_tex = usage_ok ? ensure_mfx_out(out_w, out_h, mfx_temporal.outputTextureUsage, cb_retain) : nil;
                         if (out_tex) {
                             id<MTLTexture> exp_r16 = nil;
-                            if (!auto_exp && exp_tex) {
-                                if (exp_tex.pixelFormat == MTLPixelFormatR16Float) {
-                                    exp_r16 = exp_tex;
-                                } else {
-                                    exp_r16 = ensure_mfx_exp();
-                                    id<MTLComputePipelineState> ep = mfx_finish_pipeline(2);
-                                    if (exp_r16 && ep) {
-                                        COMPUTE
-                                        if (compute_dirty) [compute memoryBarrierWithScope:MTLBarrierScopeBuffers | MTLBarrierScopeTextures];
-                                        [compute setComputePipelineState:ep];
-                                        RESET_COMPUTE_CACHE();
-                                        [compute setTexture:exp_tex atIndex:0];
-                                        [compute setTexture:exp_r16 atIndex:1];
-                                        [compute dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(1, 1, 1)];
-                                        compute_dirty = 1;
+                            if (!auto_exp) {
+                                if (exp_tex) {
+                                    if (exp_tex.pixelFormat == MTLPixelFormatR16Float) {
+                                        exp_r16 = exp_tex;
+                                    } else {
+                                        exp_r16 = ensure_mfx_exp();
+                                        id<MTLComputePipelineState> ep = mfx_finish_pipeline(2);
+                                        if (exp_r16 && ep) {
+                                            COMPUTE
+                                            if (compute_dirty) [compute memoryBarrierWithScope:MTLBarrierScopeBuffers | MTLBarrierScopeTextures];
+                                            [compute setComputePipelineState:ep];
+                                            RESET_COMPUTE_CACHE();
+                                            [compute setTexture:exp_tex atIndex:0];
+                                            [compute setTexture:exp_r16 atIndex:1];
+                                            [compute dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(1, 1, 1)];
+                                            compute_dirty = 1;
+                                        }
                                     }
+                                } else {
+                                    exp_r16 = ensure_mfx_exp_one();
                                 }
                             }
                             FLUSH_PRE_MFX();
@@ -5453,16 +5973,7 @@ static NTSTATUS submit(void *p)
             pthread_mutex_unlock(&submit_lock);
             return 0;
         }
-        os_unfair_lock_lock(&residency_lock);
-        if (residency_added) {
-            u64 r0 = st_on ? now_ns() : 0;
-            [residency commit];
-            if (st_on) st_rcom_ns += now_ns() - r0;
-            residency_added = 0;
-            residency_removed = 0;
-            st_rcom++;
-        }
-        os_unfair_lock_unlock(&residency_lock);
+        commit_residency_added(st_on, &st_rcom, &st_rcom_ns);
         if (st_on) {
             gstats.cbs += 1 + st_extra_cbs;
             gstats.words += a->words;
@@ -5470,6 +5981,7 @@ static NTSTATUS submit(void *p)
             gstats.compute_enc += st_cenc;
             gstats.render_enc += st_renc;
             gstats.render_pipelined += st_rpipe;
+            gstats.render_merged += st_rmerge;
             gstats.blit_enc += st_benc;
             gstats.dispatches += st_disp;
             gstats.draws += st_draw;
@@ -5481,6 +5993,8 @@ static NTSTATUS submit(void *p)
             gstats.ind_r_calls += st_irc;
             gstats.barriers_c += st_bc;
             gstats.barriers_c_imp += st_bc_imp;
+            gstats.barriers_c_narrow += st_bc_narrow;
+            gstats.barriers_c_skip += st_bc_skip;
             gstats.barriers_r += st_br;
             gstats.sync_depth += st_sdepth;
             gstats.clear_uav += st_cuav;
@@ -5623,7 +6137,19 @@ static NTSTATUS submit(void *p)
             while (seen < serial && !atomic_compare_exchange_weak(completion_word, &seen, serial)) {}
         }];
         attach_residency(commands);
+        u64 sub_pre_commit_ns = sub_enter_ns ? now_ns() : 0;
         [commands commit];
+        if (sub_enter_ns) {
+            u64 sub_done_ns = now_ns();
+            u64 sub_tot = sub_done_ns - sub_enter_ns;
+            if (sub_tot >= 50000000ull) {
+                fprintf(stderr,
+                        "macbox_metal: slow_submit serial=%llu total=%.1fms (lock=%.1fms enc=%.1fms res=%.1fms commit=%.1fms words=%llu)\n",
+                        serial, sub_tot * 1e-6, (sub_locked_ns - sub_enter_ns) * 1e-6,
+                        (sub_pre_commit_ns - sub_locked_ns) * 1e-6, st_rcom_ns * 1e-6,
+                        (sub_done_ns - sub_pre_commit_ns) * 1e-6, a->words);
+            }
+        }
         pthread_mutex_unlock(&submit_lock);
         a->serial = serial;
         a->ok = 1;
@@ -5645,15 +6171,21 @@ static NTSTATUS wait_serial(void *p)
 }
 
 // Private texture heap pools: separate long-lived render/depth targets (64 MiB
-// heaps) from streamed CPU-fed textures (32 MiB heaps) so transient loading
-// textures never pin render-target heaps and empty heaps reclaim cleanly.
+// heaps), streamed large textures (32 MiB heaps), and small/trimmed textures
+// (<= 256 KiB in 8 MiB heaps) so small textures never pin or fragment 32 MiB heaps.
 static NSMutableArray<id<MTLHeap>> *tex_heaps;
+static NSMutableArray<id<MTLHeap>> *tex_heaps_small;
 static NSMutableArray<id<MTLHeap>> *rt_heaps;
+static NSMutableArray<id<MTLHeap>> *rt_heaps_small;
 static NSMutableArray<id<MTLHeap>> *buf_heaps;
 static os_unfair_lock tex_heap_lock = OS_UNFAIR_LOCK_INIT;
 static os_unfair_lock buf_heap_lock = OS_UNFAIR_LOCK_INIT;
-static const NSUInteger TEX_HEAP_BYTES = 32ull << 20;
-static const NSUInteger RT_HEAP_BYTES = 64ull << 20;
+static const NSUInteger TEX_HEAP_BYTES = 8ull << 20;
+static const NSUInteger TEX_SMALL_HEAP_BYTES = 4ull << 20;
+static const NSUInteger TEX_SMALL_MAX_ALLOC = 512ull << 10;
+static const NSUInteger RT_HEAP_BYTES = 8ull << 20;
+static const NSUInteger RT_SMALL_HEAP_BYTES = 2ull << 20;
+static const NSUInteger RT_SMALL_MAX_ALLOC = 512ull << 10;
 static const NSUInteger TEX_HEAP_MAX_ALLOC = 64ull << 20;
 
 static void prune_heap_pool_locked(NSMutableArray<id<MTLHeap>> *pool, NSUInteger keep, _Atomic u64 *cnt_p, _Atomic u64 *bytes_p)
@@ -5674,14 +6206,29 @@ static void prune_heap_pool_locked(NSMutableArray<id<MTLHeap>> *pool, NSUInteger
     }
 }
 
+static void tex_heap_used_bytes(u64 *th_out, u64 *rh_out)
+{
+    u64 th = 0, rh = 0;
+    os_unfair_lock_lock(&tex_heap_lock);
+    for (id<MTLHeap> h in tex_heaps) th += (u64)h.usedSize;
+    for (id<MTLHeap> h in tex_heaps_small) th += (u64)h.usedSize;
+    for (id<MTLHeap> h in rt_heaps) rh += (u64)h.usedSize;
+    for (id<MTLHeap> h in rt_heaps_small) rh += (u64)h.usedSize;
+    os_unfair_lock_unlock(&tex_heap_lock);
+    *th_out = th;
+    *rh_out = rh;
+}
+
 static void prune_empty_tex_heaps(void)
 {
     os_unfair_lock_lock(&tex_heap_lock);
-    prune_heap_pool_locked(tex_heaps, 2, &res_th_cnt, &res_th_bytes);
-    prune_heap_pool_locked(rt_heaps, 1, &res_rh_cnt, &res_rh_bytes);
+    prune_heap_pool_locked(tex_heaps, 1, &res_th_cnt, &res_th_bytes);
+    prune_heap_pool_locked(tex_heaps_small, 0, &res_th_cnt, &res_th_bytes);
+    prune_heap_pool_locked(rt_heaps, 0, &res_rh_cnt, &res_rh_bytes);
+    prune_heap_pool_locked(rt_heaps_small, 0, &res_rh_cnt, &res_rh_bytes);
     os_unfair_lock_unlock(&tex_heap_lock);
     os_unfair_lock_lock(&buf_heap_lock);
-    prune_heap_pool_locked(buf_heaps, 1, &res_bh_cnt, &res_bh_bytes);
+    prune_heap_pool_locked(buf_heaps, 0, &res_bh_cnt, &res_bh_bytes);
     os_unfair_lock_unlock(&buf_heap_lock);
 }
 
@@ -5690,11 +6237,22 @@ static id<MTLTexture> alloc_private_texture(MTLTextureDescriptor *d)
     MTLSizeAndAlign sa = [device heapTextureSizeAndAlignWithDescriptor:d];
     if (sa.size == 0 || sa.size > TEX_HEAP_MAX_ALLOC) return nil;
     int is_rt = (d.usage & MTLTextureUsageRenderTarget) != 0;
+    int is_rt_small = is_rt && sa.size <= RT_SMALL_MAX_ALLOC;
+    int is_small = !is_rt && sa.size <= TEX_SMALL_MAX_ALLOC;
     os_unfair_lock_lock(&tex_heap_lock);
     if (!tex_heaps) tex_heaps = [NSMutableArray new];
+    if (!tex_heaps_small) tex_heaps_small = [NSMutableArray new];
     if (!rt_heaps) rt_heaps = [NSMutableArray new];
-    NSMutableArray<id<MTLHeap>> *pool = is_rt ? rt_heaps : tex_heaps;
-    NSUInteger heap_bytes = is_rt ? RT_HEAP_BYTES : TEX_HEAP_BYTES;
+    if (!rt_heaps_small) rt_heaps_small = [NSMutableArray new];
+    NSMutableArray<id<MTLHeap>> *pool = is_rt
+        ? (is_rt_small ? rt_heaps_small : rt_heaps)
+        : (is_small ? tex_heaps_small : tex_heaps);
+    int low_mem_gpu = device && device.recommendedMaxWorkingSetSize <= (12ull << 30);
+    NSUInteger rt_sz = is_rt_small ? RT_SMALL_HEAP_BYTES : (low_mem_gpu ? (4ull << 20) : RT_HEAP_BYTES);
+    NSUInteger tex_sz = is_small
+        ? (low_mem_gpu ? (2ull << 20) : TEX_SMALL_HEAP_BYTES)
+        : (low_mem_gpu ? (4ull << 20) : TEX_HEAP_BYTES);
+    NSUInteger heap_bytes = is_rt ? rt_sz : tex_sz;
     id<MTLTexture> t = nil;
     NSUInteger count = pool.count;
     // First-fit from oldest heap so long-lived textures pack into early heaps
@@ -5707,7 +6265,7 @@ static id<MTLTexture> alloc_private_texture(MTLTextureDescriptor *d)
         }
     }
     if (!t) {
-        prune_heap_pool_locked(pool, is_rt ? 1 : 2, is_rt ? &res_rh_cnt : &res_th_cnt, is_rt ? &res_rh_bytes : &res_th_bytes);
+        prune_heap_pool_locked(pool, is_rt ? 1 : (is_small ? 1 : 2), is_rt ? &res_rh_cnt : &res_th_cnt, is_rt ? &res_rh_bytes : &res_th_bytes);
         MTLHeapDescriptor *hd = [MTLHeapDescriptor new];
         hd.type = MTLHeapTypeAutomatic;
         hd.storageMode = MTLStorageModePrivate;
@@ -5894,7 +6452,7 @@ static NTSTATUS make_buffer_view(void *p)
 // Shared buffer heap pool for PhysicalHeap sections <= 32 MiB (64 KiB aligned),
 // keeping the residency set small even when the title allocates many small
 // physical-page sections.
-static const NSUInteger BUF_HEAP_BYTES = 256ull << 20;
+static const NSUInteger BUF_HEAP_BYTES = 8ull << 20;
 static const NSUInteger BUF_HEAP_MAX_ALLOC = 32ull << 20;
 
 // 16: allocates a shared, untracked Metal buffer of `len` bytes (zeroed unless
@@ -5997,6 +6555,87 @@ static NTSTATUS archive_stats(void *p)
     return 0;
 }
 
+// 18: polls accumulated native AppKit relative mouse motion, scroll wheel,
+// and latched mouse buttons (LMB=bit0, RMB=bit1).
+struct poll_mouse_args { double dx, dy, scroll_y; u64 buttons, captured, ok; };
+static NTSTATUS poll_mouse(void *p)
+{
+    struct poll_mouse_args *a = p;
+    os_unfair_lock_lock(&mouse_lock);
+    a->dx = mouse_dx;
+    a->dy = mouse_dy;
+    a->scroll_y = mouse_scroll_y;
+    a->buttons = (u64)(mouse_held | mouse_pressed);
+    a->captured = (u64)mouse_captured;
+    mouse_dx = 0.0;
+    mouse_dy = 0.0;
+    mouse_scroll_y = 0.0;
+    mouse_pressed = 0;
+    os_unfair_lock_unlock(&mouse_lock);
+    a->ok = mouse_monitor_installed ? 1 : 0;
+    return 0;
+}
+
+// Polls native macOS GameController.framework (DualShock 4, DualSense, Xbox)
+// over Bluetooth or USB for slot `a->slot`.
+struct poll_gamepad_args {
+    u64 slot, buttons, connected;
+    double lt, rt, lx, ly, rx, ry;
+};
+static int gc_inited = 0;
+static NTSTATUS poll_gamepad(void *p)
+{
+    struct poll_gamepad_args *a = p;
+    a->connected = 0;
+    a->buttons = 0;
+    a->lt = a->rt = a->lx = a->ly = a->rx = a->ry = 0.0;
+    @autoreleasepool {
+        if (!gc_inited) {
+            gc_inited = 1;
+            if ([GCController respondsToSelector:@selector(setShouldMonitorBackgroundEvents:)]) {
+                GCController.shouldMonitorBackgroundEvents = YES;
+            }
+        }
+        NSArray<GCController *> *list = [GCController controllers];
+        u64 idx = 0;
+        for (GCController *ctrl in list) {
+            GCExtendedGamepad *gp = ctrl.extendedGamepad;
+            if (!gp) continue;
+            if (idx++ != a->slot) continue;
+            u64 b = 0;
+            if (gp.buttonMenu.pressed) b |= 0x1;
+            if (gp.buttonOptions.pressed) b |= 0x2;
+            if ([gp isKindOfClass:[GCDualShockGamepad class]]) {
+                if (((GCDualShockGamepad *)gp).touchpadButton.pressed) b |= 0x2;
+            } else if ([gp isKindOfClass:[GCDualSenseGamepad class]]) {
+                if (((GCDualSenseGamepad *)gp).touchpadButton.pressed) b |= 0x2;
+            }
+            if (gp.buttonA.pressed) b |= 0x4;
+            if (gp.buttonB.pressed) b |= 0x8;
+            if (gp.buttonX.pressed) b |= 0x10;
+            if (gp.buttonY.pressed) b |= 0x20;
+            if (gp.dpad.up.pressed) b |= 0x40;
+            if (gp.dpad.down.pressed) b |= 0x80;
+            if (gp.dpad.left.pressed) b |= 0x100;
+            if (gp.dpad.right.pressed) b |= 0x200;
+            if (gp.leftShoulder.pressed) b |= 0x400;
+            if (gp.rightShoulder.pressed) b |= 0x800;
+            if (gp.leftThumbstickButton.pressed) b |= 0x1000;
+            if (gp.rightThumbstickButton.pressed) b |= 0x2000;
+            a->buttons = b;
+            a->lt = (double)gp.leftTrigger.value;
+            a->rt = (double)gp.rightTrigger.value;
+            a->lx = (double)gp.leftThumbstick.xAxis.value;
+            a->ly = (double)gp.leftThumbstick.yAxis.value;
+            a->rx = (double)gp.rightThumbstick.xAxis.value;
+            a->ry = (double)gp.rightThumbstick.yAxis.value;
+            a->connected = 1;
+            break;
+        }
+    }
+    return 0;
+}
+
 __attribute__((visibility("default"))) const void *__wine_unix_call_funcs[] = {
     init,
     nop,
@@ -6016,6 +6655,8 @@ __attribute__((visibility("default"))) const void *__wine_unix_call_funcs[] = {
     make_buffer_view,
     make_buffer,
     archive_stats,
+    poll_mouse,
+    poll_gamepad,
 };
 OBJC
 codesign -s - -f "$so_tmp" 2>/dev/null

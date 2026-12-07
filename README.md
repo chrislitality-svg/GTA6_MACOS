@@ -10,7 +10,7 @@
 
 ---
 
-我们从一个具体的问题出发：当手柄已经连上、画面却停在「按键开始」，开发者能否沿着一次按键，找到它在哪一步丢了？MacBox GDK 是为这种追问而建的开源兼容层。它在 Apple 芯片 Mac 上加载 Xbox Series X|S 的 GDK 程序，把图形工作交给 Metal，也接管输入、声音和存储。项目源自上游 MacBox GDK，并保留 Windows 路径。
+我们从一个具体的问题出发：当手柄已经连上、画面却停在「按键开始」，开发者能否沿着一次按键，找到它在哪一步丢了？MacBox GDK 是为这种追问而建的开源兼容层。它在 Apple 芯片 Mac 上加载 Xbox Series X|S 的 GDK 程序，把图形工作交给 Metal，也接管输入、声音和存储。项目源自上游 MacBox GDK，并结合 Apple Silicon 实测性能与稳定性优化，同时保留 Windows 路径。
 
 ```mermaid
 flowchart LR
@@ -40,11 +40,16 @@ tools/macos/test-metal.sh --without-toolkit
 
 ### 要运行程序
 
-完整运行环境还需要苹果的 Game Porting Toolkit。准备好工具包后执行下列命令，把示例路径换成你有权使用的未加密程序，并将程序、游戏数据、缓存和存档放在仓库外。
+完整运行环境还需要苹果的 Game Porting Toolkit。准备好工具包后执行下列命令，把示例路径换成你有权使用的未加密程序，并将程序、游戏数据、缓存和存档放在仓库外：
 
 ```sh
 GPTK_DMG=/path/to/Game_Porting_Toolkit.dmg ./setup.sh
-tools/macos/run.sh run --execute /path/to/title.exe
+MACBOX_GPU=metal \
+MACBOX_METAL_RETINA=0 \
+MACBOX_METAL_RT_COMPRESS=1 \
+MACBOX_WINDOW_MAX=1280x720 \
+MACBOX_METAL_MAX_TEX_DIM=256 \
+  tools/macos/run.sh run --execute /path/to/title.exe
 ```
 
 ---

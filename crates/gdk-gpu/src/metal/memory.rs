@@ -53,6 +53,72 @@ fn next_wrap_id() -> u64 {
 
 /// Wraps by their start.
 static WRAPS: RwLock<BTreeMap<usize, Wrap>> = RwLock::new(BTreeMap::new());
+/// CPU-only committed title ranges (`flags & 3 == 1` or `PAGE_GRAPHICS_NOACCESS`)
+/// held back from eager `newBufferWithBytesNoCopy` wiring until GPU work actually
+/// touches them (`MACBOX_METAL_LAZY_CPU_WRAPS=1`, default on).
+static DEFERRED_WRAPS: RwLock<BTreeMap<usize, usize>> = RwLock::new(BTreeMap::new());
+static DEFERRED_COUNT: AtomicU64 = AtomicU64::new(0);
+static DEFERRED_PROMOTED: AtomicU64 = AtomicU64::new(0);
+
+fn lazy_cpu_wraps() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = !std::env::var("MACBOX_METAL_LAZY_CPU_WRAPS")
+            .is_ok_and(|v| matches!(v.trim(), "0" | "off" | "false"));
+        if on {
+            tracing::info!("MACBOX_METAL_LAZY_CPU_WRAPS=1: deferring Metal wiring of CPU-only XMem commits until GPU access");
+        }
+        on
+    })
+}
+
+fn remove_deferred_in(map: &mut BTreeMap<usize, usize>, at: usize, len: usize) {
+    let end = at.saturating_add(len.max(1));
+    let mut keys = Vec::new();
+    if let Some((&s, &l)) = map.range(..at).next_back()
+        && s.saturating_add(l) > at
+    {
+        keys.push(s);
+    }
+    for (&s, _) in map.range(at..end) {
+        keys.push(s);
+    }
+    for k in keys {
+        map.remove(&k);
+    }
+    DEFERRED_COUNT.store(map.len() as u64, Ordering::Relaxed);
+}
+
+fn take_deferred_covering(va: usize) -> Option<(usize, usize)> {
+    if DEFERRED_COUNT.load(Ordering::Relaxed) == 0 {
+        return None;
+    }
+    let mut map = DEFERRED_WRAPS.write().unwrap_or_else(|e| e.into_inner());
+    let (&s, &l) = map.range(..=va).next_back()?;
+    if va < s.saturating_add(l) {
+        map.remove(&s);
+        DEFERRED_COUNT.store(map.len() as u64, Ordering::Relaxed);
+        Some((s, l))
+    } else {
+        None
+    }
+}
+
+/// Records a CPU-only committed range `[at, at + len)` without wiring it into
+/// Metal unless GPU work actually translates an address inside it.
+pub(crate) fn defer_wrap(at: usize, len: usize) {
+    if super::metal().is_none() || len == 0 {
+        return;
+    }
+    if !lazy_cpu_wraps() {
+        wrap(at, len);
+        return;
+    }
+    let mut map = DEFERRED_WRAPS.write().unwrap_or_else(|e| e.into_inner());
+    remove_deferred_in(&mut map, at, len);
+    map.insert(at, len);
+    DEFERRED_COUNT.store(map.len() as u64, Ordering::Relaxed);
+}
 /// Ranges asked for that ran past their wrap, and lookups that found none.
 static CROSSINGS: AtomicU64 = AtomicU64::new(0);
 static MISSES: AtomicU64 = AtomicU64::new(0);
@@ -575,30 +641,52 @@ fn span_for_root_view(map: &BTreeMap<usize, Wrap>, va: usize, first: usize, run_
 
 /// Evicts subsumed and cold owned spans that have no live descriptor-heap uses,
 /// keeping `MTLResidencySet` bounded during long streaming / driving sessions
-/// without ever invalidating active descriptor slots.
+/// without ever invalidating active descriptor slots. Filters out
+/// descriptor-heap-pinned spans before applying `MAX_EVICT` so long-lived
+/// `spans_buf` cannot head-of-line block eviction of cold `spans_root`.
 fn evict_cold_spans(frame: u64) {
-    const OWNED_BYTES_LIMIT: u64 = 64 << 20;
-    const OWNED_COUNT_LIMIT: usize = 32;
+    const OWNED_BYTES_LIMIT: u64 = 16 << 20;
+    const OWNED_COUNT_LIMIT: usize = 24;
     const MAX_EVICT: usize = 256;
+    let pressure = super::texture::under_memory_pressure();
+    let ws = super::working_set();
+    let low_mem = ws > 0 && ws <= (12 << 30);
     let mut retired: Vec<Wrap> = Vec::new();
     let mut ids: Vec<u32> = Vec::new();
-    let mut views: Vec<Handle> = Vec::new();
+    let mut views: Vec<std::sync::Arc<crate::descriptor::metal::TypedView>> = Vec::new();
     let mut removed_wrap_ids: Vec<u64> = Vec::new();
     {
         // Lock order: `BUILDING.write` -> `SPANS.write` -> `descriptor::metal`.
         let _building = BUILDING.write().unwrap_or_else(|e| e.into_inner());
         let mut spans = SPANS.write().unwrap_or_else(|e| e.into_inner());
+        if spans.is_empty() {
+            return;
+        }
         let snap: Vec<_> = spans
             .iter()
             .map(|(&(s, l), w)| (s, l, w.owned, w.last_used.load(Ordering::Relaxed)))
             .collect();
-        let owned_cnt = snap.iter().filter(|x| x.2).count();
-        let min_age = if owned_cnt > 256 { 90 } else { 180 };
+        let unpinned_owned_cnt = spans
+            .values()
+            .filter(|w| w.owned && !crate::descriptor::metal::has_live_uses(w.wrap_id))
+            .count();
+        let min_age = if low_mem || pressure {
+            15
+        } else if unpinned_owned_cnt > 128 {
+            30
+        } else {
+            60
+        };
         // Check live uses before a span counts against the eviction budget.
         // Hold BUILDING throughout so no descriptor can gain a reference
         // between this check and removal.
         let candidates = select_evictable_spans(
-            &snap, frame, min_age, OWNED_BYTES_LIMIT, OWNED_COUNT_LIMIT, MAX_EVICT,
+            &snap,
+            frame,
+            min_age,
+            OWNED_BYTES_LIMIT,
+            OWNED_COUNT_LIMIT,
+            MAX_EVICT,
             |key| !crate::descriptor::metal::has_live_uses(spans[&key].wrap_id),
         );
         for key in candidates {
@@ -619,9 +707,7 @@ fn evict_cold_spans(frame: u64) {
         }
     }
     note_removed_wraps(&removed_wrap_ids);
-    for v in views {
-        bury_view(v);
-    }
+    drop(views);
     for w in &retired {
         bury_wrap(w);
     }
@@ -799,14 +885,48 @@ pub(crate) fn translate_checked(va: u64, len: u64) -> Option<(Place, bool)> {
         collect(hit.handle, hit.wrap_id);
         return Some((hit, is_single));
     }
-    let map = WRAPS.read().unwrap_or_else(|e| e.into_inner());
-    let place = find(&map, va as usize);
+    let mut map = WRAPS.read().unwrap_or_else(|e| e.into_inner());
+    let mut place = find(&map, va as usize);
+    // If the address lies in a deferred CPU-only commit, promote and wrap it on demand.
+    if place.is_none() && DEFERRED_COUNT.load(Ordering::Relaxed) > 0 {
+        drop(map);
+        if let Some((ds, dl)) = take_deferred_covering(va as usize) {
+            DEFERRED_PROMOTED.fetch_add(1, Ordering::Relaxed);
+            wrap(ds, dl);
+        }
+        map = WRAPS.read().unwrap_or_else(|e| e.into_inner());
+        place = find(&map, va as usize);
+    }
     let mut is_single = true;
     let found = match place {
         Some(p) if (p.left as u64) < len => match span(&map, va as usize, len as usize) {
             Some(span) => {
                 is_single = false;
                 Some(span)
+            }
+            None if DEFERRED_COUNT.load(Ordering::Relaxed) > 0 => {
+                let next_va = (va as usize).saturating_add(p.left);
+                drop(map);
+                if let Some((ds, dl)) = take_deferred_covering(next_va) {
+                    DEFERRED_PROMOTED.fetch_add(1, Ordering::Relaxed);
+                    wrap(ds, dl);
+                    map = WRAPS.read().unwrap_or_else(|e| e.into_inner());
+                    match span(&map, va as usize, len as usize) {
+                        Some(span) => {
+                            is_single = false;
+                            Some(span)
+                        }
+                        None => {
+                            CROSSINGS.fetch_add(1, Ordering::Relaxed);
+                            note_miss();
+                            find(&map, va as usize)
+                        }
+                    }
+                } else {
+                    CROSSINGS.fetch_add(1, Ordering::Relaxed);
+                    note_miss();
+                    place
+                }
             }
             None => {
                 CROSSINGS.fetch_add(1, Ordering::Relaxed);
@@ -1383,6 +1503,22 @@ pub(crate) struct Pins {
 }
 
 impl Pins {
+    /// Returns `true` when no handles are currently pinned by this set.
+    pub(crate) fn is_empty(&self) -> bool {
+        self.handles.is_empty()
+    }
+
+    /// Drops all pinned handles from an idle, non-in-flight segment and marks
+    /// it `had_miss` so any future re-execution re-resolves from live memory.
+    pub(crate) fn release_for_reresolve(&mut self) {
+        self.had_miss = true;
+        self.wrap_ids.clear();
+        self.short_root_ends.clear();
+        if !self.handles.is_empty() {
+            unpin_handles(self.handles.drain());
+        }
+    }
+
     /// Merges pins already acquired in `other` into `self`, releasing
     /// duplicate pin counts.
     pub(crate) fn extend_from(&mut self, mut other: Pins) {
@@ -1429,6 +1565,22 @@ fn unpin_handles(handles: impl IntoIterator<Item = super::Handle>) {
     for h in to_grave {
         grave.push_back((frame, Gone::Object(h)));
     }
+}
+
+/// Returns `true` when at least one already-buried handle is still held alive
+/// by an active `Pins` refcount.
+pub(crate) fn has_buried_pins() -> bool {
+    let state = PIN_STATE.lock().unwrap_or_else(|e| e.into_inner());
+    state.as_ref().is_some_and(|s| !s.buried.is_empty())
+}
+
+/// Returns `true` if `pins` holds any handle that has already been buried.
+pub(crate) fn pins_have_buried(pins: &Pins) -> bool {
+    if pins.handles.is_empty() {
+        return false;
+    }
+    let state = PIN_STATE.lock().unwrap_or_else(|e| e.into_inner());
+    state.as_ref().is_some_and(|s| !s.buried.is_empty() && pins.handles.iter().any(|h| s.buried.contains(h)))
 }
 
 impl Drop for Pins {
@@ -1550,9 +1702,20 @@ fn drain_deferred_ids() {
 /// a frame whose submitted work the GPU has run (it runs frames behind:
 /// waiting for all of it to be done, the grave never emptied).
 pub(crate) fn reap(frame: u64, last_serial: u64) {
-    if frame.is_multiple_of(30) && frame > 0 {
-        super::texture::evict_unused(frame);
-        evict_cold_spans(frame);
+    if frame > 0 {
+        if frame.is_multiple_of(30) {
+            super::texture::evict_unused(frame);
+            evict_cold_spans(frame);
+            crate::descriptor::metal::evict_unused_typed(frame);
+        } else if super::texture::under_memory_pressure() {
+            super::texture::evict_unused(frame);
+            if frame.is_multiple_of(10) {
+                evict_cold_spans(frame);
+            }
+        }
+        if frame.is_multiple_of(4) && has_buried_pins() {
+            crate::list::metal::release_buried_segment_pins();
+        }
     }
     let Some(m) = super::metal() else { return };
     let done = m.completed();
@@ -1665,7 +1828,7 @@ struct Removed {
     needs_wait: bool,
     wraps: Vec<Wrap>,
     ids: Vec<u32>,
-    views: Vec<Handle>,
+    views: Vec<std::sync::Arc<crate::descriptor::metal::TypedView>>,
 }
 
 impl Removed {
@@ -1683,9 +1846,7 @@ fn finish_removed(removed: Removed) {
         wait_for_gpu();
     }
     super::pages::free_ids(&removed.ids);
-    for v in removed.views {
-        bury_view(v);
-    }
+    drop(removed.views);
     for w in &removed.wraps {
         bury_wrap(w);
     }
@@ -1694,6 +1855,10 @@ fn finish_removed(removed: Removed) {
 pub(crate) fn unwrap(at: usize, len: usize) {
     if super::metal().is_none() {
         return;
+    }
+    if DEFERRED_COUNT.load(Ordering::Relaxed) > 0 {
+        let mut d = DEFERRED_WRAPS.write().unwrap_or_else(|e| e.into_inner());
+        remove_deferred_in(&mut d, at, len);
     }
     let removed = {
         let _building = BUILDING.write().unwrap_or_else(|e| e.into_inner());
@@ -1753,9 +1918,7 @@ fn finish_deferred_removed(removed: Removed) -> Option<u64> {
         super::pages::free_ids(&removed.ids);
         None
     };
-    for v in removed.views {
-        bury_view(v);
-    }
+    drop(removed.views);
     for w in &removed.wraps {
         bury_wrap(w);
     }
@@ -1975,8 +2138,13 @@ pub(crate) fn debug_stats() -> String {
             }
         }
     }
+    let (pin_cnt, pin_buried) = {
+        let state = PIN_STATE.lock().unwrap_or_else(|e| e.into_inner());
+        state.as_ref().map_or((0, 0), |s| (s.counts.len(), s.buried.len()))
+    };
+    let grave_cnt = GRAVE.lock().unwrap_or_else(|e| e.into_inner()).len();
     format!(
-        "wraps_own={wo_c}({}M) wraps_slice={ws_c}({}M) spans_root={sr_c}({}M hot10={sr_hot}) spans_buf={sb_c}({}M) spans_virt={sv_c}",
+        "wraps_own={wo_c}({}M) wraps_slice={ws_c}({}M) spans_root={sr_c}({}M hot10={sr_hot}) spans_buf={sb_c}({}M) spans_virt={sv_c} pin={pin_cnt}(buried={pin_buried}) grave={grave_cnt}",
         wo_b >> 20, ws_b >> 20, sr_b >> 20, sb_b >> 20
     )
 }
@@ -2275,4 +2443,9 @@ mod tests {
         note_removed_wraps(&[202]);
         assert!(!segment_valid(&pins, u1, g1), "removing a pinned wrap invalidates segment");
     }
+}
+
+#[cfg(test)]
+pub(crate) fn test_pin_handle(handle: super::Handle) {
+    collect(handle, 0);
 }

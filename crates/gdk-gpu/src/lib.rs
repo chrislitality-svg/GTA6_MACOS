@@ -239,6 +239,20 @@ pub fn metal_physical_reserved(base: usize, len: usize) {
     watch::metal_physical_reserved(base, len);
 }
 
+/// Polls accumulated native AppKit relative mouse motion, scroll wheel, and
+/// latched button state (`LMB=bit0, RMB=bit1`) when running on the Metal backend.
+#[cfg(windows)]
+pub fn metal_poll_mouse() -> Option<(f64, f64, f64, u32, bool)> {
+    metal::metal()?.poll_mouse()
+}
+
+/// Polls a native macOS GameController.framework gamepad (DualShock 4,
+/// DualSense, Xbox) at `slot` when running on the Metal backend.
+#[cfg(windows)]
+pub fn metal_poll_gamepad(slot: usize) -> Option<(u32, f32, f32, f32, f32, f32, f32)> {
+    metal::metal()?.poll_gamepad(slot)
+}
+
 /// Removes the direct-mapped Metal physical-page reservation starting at `base`.
 #[cfg(windows)]
 pub fn metal_physical_released(base: usize) {
@@ -254,8 +268,20 @@ pub use physical_runs::{
 /// Wraps committed title memory `[at, at + len)` for Metal (`MACBOX_GPU=metal`).
 #[cfg(windows)]
 pub fn title_memory_committed(at: usize, len: usize) {
+    title_memory_committed_with(at, len, true);
+}
+
+/// Wraps committed title memory `[at, at + len)` for Metal, deferring Metal
+/// residency wiring for CPU-only allocations (`gpu_accessible == false`) until
+/// GPU work actually references them.
+#[cfg(windows)]
+pub fn title_memory_committed_with(at: usize, len: usize, gpu_accessible: bool) {
     if metal::on() && at != 0 {
-        metal::memory::wrap(at, len);
+        if gpu_accessible {
+            metal::memory::wrap(at, len);
+        } else {
+            metal::memory::defer_wrap(at, len);
+        }
     }
 }
 

@@ -42,10 +42,102 @@ pub(crate) struct Raster {
     pub(crate) clip: u64,
 }
 
+/// Static compute-shader hazard summary computed once at pipeline creation.
+/// Bit 0 (`1`) = buffers, bit 1 (`2`) = textures.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct ComputeAccess {
+    pub(crate) uav_write_mask: u8,
+    pub(crate) read_mask: u8,
+    pub(crate) unbounded_buf_read: bool,
+    pub(crate) unbounded_buf_write: bool,
+    pub(crate) unbounded_tex_read: bool,
+    pub(crate) unbounded_tex_write: bool,
+}
+
+impl ComputeAccess {
+    const CONSERVATIVE: Self = Self {
+        uav_write_mask: 3,
+        read_mask: 3,
+        unbounded_buf_read: true,
+        unbounded_buf_write: true,
+        unbounded_tex_read: true,
+        unbounded_tex_write: true,
+    };
+
+    fn from_translated(t: &super::Translated) -> Self {
+        use gdk_shader::{ResourceType, RootType};
+        let used = &t.used;
+        if used.is_empty() {
+            return Self::CONSERVATIVE;
+        }
+        let mut out = Self {
+            uav_write_mask: 0,
+            read_mask: 0,
+            unbounded_buf_read: t.host.memory,
+            unbounded_buf_write: t.host.memory_writes,
+            unbounded_tex_read: false,
+            unbounded_tex_write: false,
+        };
+        if t.host.memory {
+            out.read_mask |= 1;
+        }
+        if t.host.memory_writes {
+            out.uav_write_mask |= 1;
+        }
+        for u in used {
+            if u.root == RootType::ResourceHeap {
+                out.read_mask |= 3;
+                out.unbounded_buf_read = true;
+                out.unbounded_tex_read = true;
+                if t.host.heap_writes {
+                    out.uav_write_mask |= 3;
+                    out.unbounded_buf_write = true;
+                    out.unbounded_tex_write = true;
+                }
+                continue;
+            }
+            if matches!(u.kind, ResourceType::Sampler) || matches!(u.root, RootType::ImmediateSampler | RootType::SamplerHeap) {
+                continue;
+            }
+            let is_uav = matches!(u.kind, ResourceType::Uav);
+            let is_buf = matches!(u.root, RootType::Descriptor) || u.dwords == 4 || matches!(u.kind, ResourceType::Cbv);
+            let is_tex = u.dwords == 8;
+            let dynamic = u.stride != 0;
+            if is_buf || !is_tex {
+                out.read_mask |= 1;
+                if dynamic {
+                    out.unbounded_buf_read = true;
+                }
+                if is_uav {
+                    out.uav_write_mask |= 1;
+                    if dynamic {
+                        out.unbounded_buf_write = true;
+                    }
+                }
+            }
+            if is_tex || !is_buf {
+                out.read_mask |= 2;
+                if dynamic {
+                    out.unbounded_tex_read = true;
+                }
+                if is_uav {
+                    out.uav_write_mask |= 2;
+                    if dynamic {
+                        out.unbounded_tex_write = true;
+                    }
+                }
+            }
+        }
+        out
+    }
+}
+
 /// A title pipeline on Metal.
 pub(crate) struct MetalPipeline {
     pub(crate) compute: bool,
     pub(crate) mesh: bool,
+    /// Static compute-shader read/write domain & unbounded-access summary.
+    pub(crate) compute_access: ComputeAccess,
     /// The compute or render pipeline.
     pub(crate) handle: Handle,
     /// A compute program's or a mesh program's thread-group size.
@@ -69,6 +161,43 @@ pub(crate) struct MetalPipeline {
     /// matching `layout.root.for_stage(v).samplers`), which the converter reads
     /// after that stage's root arguments (0: none).
     pub(crate) static_samplers: Vec<u64>,
+    /// Lazy `rectangle_gs` variant for no-input-layout `TRIANGLE`-topology PSOs
+    /// that the title draws with `IASetPrimitiveTopology(RECTANGLE_LIST)` (D3D12X).
+    rect_gs_src: Option<Box<RectGsSource>>,
+    rect_gs: std::sync::OnceLock<Option<(Handle, GeometrySizes)>>,
+}
+
+struct RectGsSource {
+    vs_dxil: Vec<u8>,
+    vs_container: Vec<u8>,
+    ps_container: Option<Vec<u8>>,
+    targets: RenderTargets,
+}
+
+impl MetalPipeline {
+    /// Returns the Metal handle and geometry sizes for drawing this pipeline
+    /// with `RECTANGLE_LIST`, lazily building a `rectangle_gs` variant if it
+    /// was created as a no-input-layout `TRIANGLE` PSO.
+    pub(crate) fn rect_geometry(&self) -> Option<(Handle, GeometrySizes)> {
+        if let Some(s) = self.geometry {
+            return Some((self.handle, s));
+        }
+        let src = self.rect_gs_src.as_deref()?;
+        *self.rect_gs.get_or_init(|| {
+            let m = crate::metal::metal()?;
+            let gs = gdk_shader::emit::rectangle_gs(&src.vs_dxil).ok()?;
+            let p = m
+                .render_pipeline(
+                    Program::Geometry { vertex: &src.vs_container, geometry: &gs },
+                    src.ps_container.as_deref(),
+                    &src.targets,
+                    &[],
+                )
+                .ok()?;
+            MADE[3].fetch_add(1, Ordering::Relaxed);
+            Some((p.handle, p.threads))
+        })
+    }
 }
 
 /// An input layout as the bridge takes it, its slots, and per-vertex
@@ -332,7 +461,7 @@ impl MetalPipeline {
         let container = |shader: &gdk_shader::emit::HostShader, v: Visibility| {
             with_root_signature(&shader.dxil, &layout.root.for_stage(v).serialize())
         };
-        if compute.is_some() {
+        if let Some(cs) = compute {
             let c = match container(host[0].0, Visibility::All) {
                 Ok(c) => c,
                 Err(e) => {
@@ -340,11 +469,15 @@ impl MetalPipeline {
                     return refuse(2, "container", shaders);
                 }
             };
+            let compute_access = cs
+                .translated()
+                .map_or(ComputeAccess::CONSERVATIVE, |t| ComputeAccess::from_translated(&t));
             let compute_samplers = vec![stage_samplers(Visibility::All)];
             return match m.compute_pipeline(&c) {
                 Ok(p) => Some(count_made(0, MetalPipeline {
                     compute: true,
                     mesh: false,
+                    compute_access,
                     handle: p.handle,
                     threads: p.threads,
                     depth: 0,
@@ -355,6 +488,8 @@ impl MetalPipeline {
                     vertex_slots: 0,
                     rect_inputs: Vec::new(),
                     static_samplers: compute_samplers,
+                    rect_gs_src: None,
+                    rect_gs: std::sync::OnceLock::new(),
                 })),
                 Err(e) => {
                     tracing::warn!(error = %e, ?shaders, "metal: compute pipeline refused");
@@ -368,7 +503,7 @@ impl MetalPipeline {
         let Some((inputs, vertex_slots, rect_elems)) = vertex_inputs(&g.inputs) else {
             return refuse(0, "an input layout Metal's vertex fetch cannot read", shaders);
         };
-        let rect_inputs = if !inputs.is_empty() && g.topology.0 == RECTANGLES { rect_elems } else { Vec::new() };
+        let rect_inputs = if !inputs.is_empty() { rect_elems } else { Vec::new() };
         // Rectangle lists without input layouts: the geometry shader that adds
         // each rectangle's fourth corner, as on the D3D12 path (which refuses
         // those whose pixel shader reads non-provoking vertex values too).
@@ -413,11 +548,26 @@ impl MetalPipeline {
                 return refuse(2, "render pipeline", shaders);
             }
         };
+        let rect_gs_src = if !is_mesh
+            && inputs.is_empty()
+            && geometry.is_none()
+            && !host.get(1).is_some_and(|(ps, _)| gdk_shader::emit::needs_vertex_deltas(&ps.dxil))
+        {
+            Some(Box::new(RectGsSource {
+                vs_dxil: host[0].0.dxil.clone(),
+                vs_container: containers[0].clone(),
+                ps_container: containers.get(1).cloned(),
+                targets,
+            }))
+        } else {
+            None
+        };
         let depth = if depth_used { m.depth_state(depth_args).unwrap_or(0) } else { 0 };
         let static_samplers = stages.iter().map(|&(_, v)| stage_samplers(v)).collect();
         Some(count_made(if geometry.is_some() { 3 } else if is_mesh { 2 } else { 1 }, MetalPipeline {
             compute: false,
             mesh: is_mesh,
+            compute_access: ComputeAccess::CONSERVATIVE,
             handle: pipeline.handle,
             threads: pipeline.threads,
             depth,
@@ -428,6 +578,8 @@ impl MetalPipeline {
             vertex_slots,
             rect_inputs,
             static_samplers,
+            rect_gs_src,
+            rect_gs: std::sync::OnceLock::new(),
         }))
     }
 }

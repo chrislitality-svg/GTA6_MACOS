@@ -3,8 +3,8 @@
 set -eu
 cd "$(dirname "$0")/../.."
 case "$#:${1:-}" in
-    0:) expected=92 ;;
-    1:--without-toolkit) expected=72 ;;
+    0:) expected=93 ;;
+    1:--without-toolkit) expected=73 ;;
     *) echo "Usage: $0 [--without-toolkit]" >&2; exit 2 ;;
 esac
 root=$PWD

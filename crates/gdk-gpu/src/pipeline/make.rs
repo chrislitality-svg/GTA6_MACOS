@@ -230,10 +230,10 @@ const BUDGET: Duration = Duration::from_millis(500);
 /// - Compile burst (`waiting > BURST_QUEUE`) or subsequent frames of a slow
 ///   outlier shader: fall back to the tight floor so gameplay stays responsive
 ///   while background workers drain the queue.
-const GRAPHICS_QUIET_MS: u64 = 80;
-const COMPUTE_QUIET_MS: u64 = 100;
-const GRAPHICS_BURST_MS: u64 = 12;
-const COMPUTE_BURST_MS: u64 = 20;
+const GRAPHICS_QUIET_MS: u64 = 4;
+const COMPUTE_QUIET_MS: u64 = 6;
+const GRAPHICS_BURST_MS: u64 = 2;
+const COMPUTE_BURST_MS: u64 = 4;
 const BURST_QUEUE: u64 = 8;
 
 /// Optional user override for non-screen graphics pipelines during live
@@ -363,11 +363,23 @@ fn enqueue(p: &Pending, now: bool) -> Option<bool> {
     (first || ahead && !p.taken.load(Ordering::Relaxed)).then_some(ahead)
 }
 
+/// `MACBOX_PREWARM_ALL=1`: queue every created pipeline for background
+/// translation and Metal binary-archive compilation at creation time (used by
+/// `tools/macos/prewarm.sh` to populate the on-disk caches before playing).
+fn prewarm_all() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("MACBOX_PREWARM_ALL").is_ok_and(|v| v == "1"))
+}
+
 /// At the title's creation of a pipeline: starts it at once if an earlier
-/// run drew with it (during loading, so the world's first frames find it).
+/// run drew with it (during loading, so the world's first frames find it),
+/// or whenever `MACBOX_PREWARM_ALL=1` is set.
 pub(crate) fn early(p: &Arc<Pending>) {
     super::library::note_created(&p.key);
-    if p.made.get().is_none() && !p.shaders.is_empty() && super::library::wanted_early(&p.key) {
+    if p.made.get().is_none()
+        && !p.shaders.is_empty()
+        && (prewarm_all() || super::library::wanted_early(&p.key))
+    {
         super::library::EARLY.fetch_add(1, Ordering::Relaxed);
         start(p, false);
     }
@@ -469,8 +481,13 @@ fn queue(p: Arc<Pending>, now: bool) {
             );
             screen::WORKERS
         } else {
-            let max_workers = if crate::metal::on() { 12 } else { 8 };
-            std::thread::available_parallelism().map_or(2, |n| (n.get() * 2 / 3).clamp(2, max_workers))
+            // Below-normal background workers yield automatically to gameplay threads,
+            // so on Metal scale up to all free cores (n - 1, capped at 16) for fast async shader compiles.
+            let max_workers = if crate::metal::on() { 16 } else { 8 };
+            std::thread::available_parallelism().map_or(2, |n| {
+                let want = if crate::metal::on() { n.get().saturating_sub(1) } else { n.get() * 2 / 3 };
+                want.clamp(2, max_workers)
+            })
         };
         let name = if p.screen { "gdk-pipelines-screen" } else { "gdk-pipelines" };
         (0..n)

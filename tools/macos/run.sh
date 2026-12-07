@@ -66,6 +66,21 @@ if [ "$MACBOX_GPU" = metal ]; then
     export WINEDLLPATH="$BRIDGE${WINEDLLPATH:+:$WINEDLLPATH}"
 fi
 
+# Auto-tune Metal memory defaults for <=16 GiB and <=24 GiB Apple Silicon Macs
+# (explicit user environment variables always win via `d`).
+HOST_RAM_BYTES="$(sysctl -n hw.memsize 2>/dev/null || echo 0)"
+if [ "$MACBOX_GPU" = metal ] && [ "${HOST_RAM_BYTES:-0}" -gt 0 ] 2>/dev/null; then
+    if [ "$HOST_RAM_BYTES" -le 17179869184 ]; then
+        d MACBOX_METAL_RETINA 0
+        d MACBOX_METAL_RT_COMPRESS 1
+        d MACBOX_METAL_MAX_TEX_DIM 128
+        d MACBOX_WINDOW_MAX 1280x720
+        d MACBOX_METALFX_FG 0
+    elif [ "$HOST_RAM_BYTES" -le 25769803776 ]; then
+        d MACBOX_METAL_RT_COMPRESS 1
+    fi
+fi
+
 # Generic Apple Silicon / RDNA2 wave64-to-SIMD32 / DirectStorage compatibility
 # defaults (override any switch in your environment).
 # macOS 26.x Rosetta cannot resume 32-byte AVX stores across write-guarded
@@ -96,6 +111,9 @@ d MACBOX_SCREEN_PASS_WAIT 15
 d MACBOX_PRESENT_COMPOSITE 1
 d MACBOX_HALVES_LOCAL 1
 d MACBOX_HALVES_SHARED_LDS 1
+d MACBOX_PAIRED_WAVES 1
+d MACBOX_HALVES_LDS_ORDER 1
+d MACBOX_HALVES_ORDER 1
 d MACBOX_HALVES_EXCHANGE 1
 d MACBOX_HALVES_WALK 1
 d MACBOX_HALVES_LDS_ROUNDS 1
@@ -114,12 +132,13 @@ d MACBOX_BVH_BUILDER 1
 d MACBOX_DISPATCH_CLAMPS 1
 d MACBOX_BATCH_CLAMPS 1
 d MACBOX_METAL_BC_CASTS 1
-d MACBOX_METAL_FAST_IR 1
+d MACBOX_METAL_FAST_IR nan
 d MACBOX_METAL_DIRECT_INDIRECT_COMPUTE 1
 d MACBOX_NULL_PAGE 1
 d MACBOX_PLACED_TWIN 1
 d MACBOX_VIEW_INLINE all
 d MACBOX_INPUT_LATCH 1
+d MACBOX_TEXTURE_BACK 1
 
 # Convert POSIX /... path env vars to Wine Z:\... paths for gdk-run.exe.
 for var in MACBOX_GAME_DIR MACBOX_CACHE_DIR MACBOX_DATA_DIR MACBOX_FIDELITYFX_DIR MACBOX_BCPACK_TABLES MACBOX_CONFIG; do
